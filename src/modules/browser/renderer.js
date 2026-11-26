@@ -47,6 +47,8 @@
 .br2-seg{display:flex;gap:6px;padding:10px 12px 0}
 .br2-seg button{flex:1;border:1px solid var(--border);background:transparent;color:var(--text-dim);border-radius:8px;padding:6px;cursor:pointer}
 .br2-seg button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.br2-seg .x{flex:0 0 auto;width:34px;display:grid;place-items:center}
+.br2-bar .btn-ic.on{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
 .br2-empty{padding:20px;color:var(--text-dim);font-size:.86em;text-align:center}
 `;
     document.head.appendChild(s);
@@ -97,7 +99,13 @@
       this.sideEl = el('aside', { class: 'br2-side', hidden: true });
       this.stage = el('div', { class: 'br2-stage' });
       this.hole = el('div', { class: 'br2-hole' });
-      this.hole.appendChild(el('div', { class: 'ph' }, icon('globe'), el('div', { text: '网页画布由本机 Edge 内核承载' }), el('div', { class: 'sub', text: '在地址栏输入网址，回车后这里会显示网页。' })));
+      this.hole.appendChild(el('div', { class: 'ph' }, icon('globe'),
+        el('div', { text: '网页在系统浏览器中打开' }),
+        el('div', { class: 'sub', text: '轻量版不再内嵌 Chromium；标签、书签、历史仍在这里管理。' }),
+        el('button', {
+          class: 'btn btn-sm btn-primary', style: { marginTop: '8px' },
+          onclick: () => this.go(this.current().url || this.settings.home || 'https://www.bing.com/')
+        }, '在系统浏览器打开')));
       this.stage.appendChild(this.hole);
       main.appendChild(this.sideEl);
       main.appendChild(this.stage);
@@ -106,9 +114,13 @@
       this.container.appendChild(page);
 
       this.renderTabs();
-      this.timer = setInterval(() => this.syncBounds(), 500);
+      this.btnBack.disabled = true;
+      this.btnFwd.disabled = true;
       API.on('browser:state', (s) => this.onState(s));
-      window.addEventListener('resize', this._onResize = () => this.syncBounds());
+      /* Esc 收起书签 / 历史侧栏（地址栏里的 Esc 另有用途，跳过） */
+      window.addEventListener('keydown', this._onKey = (e) => {
+        if (e.key === 'Escape' && this.panel && e.target !== this.addr) this.togglePanel('');
+      });
     },
 
     current() { return this.tabs[this.active] || { url: '', title: '' }; },
@@ -145,20 +157,9 @@
     load() {
       const t = this.current();
       this.addr.value = t.url || '';
-      this.hole.style.display = 'block';
-      const r = this.stage.getBoundingClientRect();
-      if (r.width < 10 || r.height < 10) return;
-      const dpr = window.devicePixelRatio || 1;
-      SGJ.__call('browser:viewShow', { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), dpr, url: t.url || '' })
-        .then((s) => this.onState(s, true)).catch((e) => window.Shell.toast('网页画布：' + e.message, 'err'));
+      this.renderTabs();
     },
-    syncBounds() {
-      if (!this.stage || !this.stage.isConnected) return;
-      const r = this.stage.getBoundingClientRect();
-      if (r.width < 10 || r.height < 10) return;
-      const dpr = window.devicePixelRatio || 1;
-      SGJ.__call('browser:viewShow', { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), dpr, url: '' }).catch(() => {});
-    },
+    syncBounds() { },
     onState(s, quiet) {
       if (!s) return;
       const t = this.current();
@@ -183,9 +184,9 @@
       SGJ.__call('browser:viewNavigate', url).catch((e) => window.Shell.toast(e.message, 'err'));
       API.raw.browser.addHistory({ url, title: url }).catch(() => {});
     },
-    back() { SGJ.__call('browser:viewBack').catch(() => {}); },
-    forward() { SGJ.__call('browser:viewForward').catch(() => {}); },
-    reload() { SGJ.__call('browser:viewReload').catch(() => {}); },
+    back() { window.Shell.toast('轻量版没有网页历史后退，请在系统浏览器里操作'); },
+    forward() { window.Shell.toast('轻量版没有网页历史前进，请在系统浏览器里操作'); },
+    reload() { if (this.current().url) SGJ.__call('browser:viewNavigate', this.current().url).catch(() => {}); },
 
     toggleBookmark() {
       const u = this.current().url;
@@ -201,6 +202,7 @@
       if (this.panel === which) which = '';
       this.panel = which;
       this.sideEl.hidden = !which;
+      if (this.btnSide) this.btnSide.classList.toggle('on', !!which);
       if (which) this.renderPanel();
       setTimeout(() => this.syncBounds(), 50);
     },
@@ -208,7 +210,8 @@
       clear(this.sideEl);
       this.sideEl.appendChild(el('div', { class: 'br2-seg' },
         el('button', { class: this.panel === 'bm' ? 'on' : '', onclick: () => { this.panel = 'bm'; this.renderPanel(); } }, '书签'),
-        el('button', { class: this.panel === 'hist' ? 'on' : '', onclick: () => { this.panel = 'hist'; this.renderPanel(); API.raw.browser.history({ limit: 120 }).then((h) => { this.hist = h || []; this.renderPanel(); }); } }, '历史')));
+        el('button', { class: this.panel === 'hist' ? 'on' : '', onclick: () => { this.panel = 'hist'; this.renderPanel(); API.raw.browser.history({ limit: 120 }).then((h) => { this.hist = h || []; this.renderPanel(); }); } }, '历史'),
+        el('button', { class: 'x', title: '收起', onclick: () => this.togglePanel('') }, '\u00d7')));
       const list = el('div', { class: 'br2-list' });
       if (this.panel === 'bm') {
         if (!this.bms.length) list.appendChild(el('div', { class: 'br2-empty', text: '还没有书签。点地址栏右边的星星收藏当前页。' }));
@@ -229,6 +232,7 @@
     detach() {
       if (this.timer) { clearInterval(this.timer); this.timer = null; }
       if (this._onResize) { window.removeEventListener('resize', this._onResize); this._onResize = null; }
+      if (this._onKey) { window.removeEventListener('keydown', this._onKey); this._onKey = null; }
       if (window.SGJ && SGJ.__call) SGJ.__call('browser:viewHide').catch(() => {});
       this.stage = null;
     }

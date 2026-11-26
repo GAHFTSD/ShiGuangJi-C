@@ -12,6 +12,10 @@
   const BASE = location.pathname.replace(/[^/]*$/, ''); // 以 / 结尾
   const ORIGIN = location.origin;
   window.__SGJ_BASE = BASE;
+  /* 浏览器界面模式：隐藏窗口按钮、禁用拖动区；宿主端也把 win:* 变成 no-op */
+  const BROWSER_SHELL = /(?:^\?|&)shell=browser(?:&|$)/.test(location.search);
+  window.__SGJ_BROWSER_SHELL = BROWSER_SHELL;
+  if (BROWSER_SHELL) document.body.classList.add('browser-shell');
 
   function localUrl(p) {
     if (!p) return '';

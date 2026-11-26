@@ -18,8 +18,8 @@ _tools/
 *.user
 *.log
 
-# 例外：WebView2 静态加载库要随源码一起提交（否则 clone 后无法直接构建）
-!third_party/webview2/x64/WebView2LoaderStatic.lib
+# test harness output
+src/modules/mods/test/modtest.exe
 
 # editor / OS
 .vscode/

@@ -2,11 +2,13 @@
   "id": "mods",
   "route": "#/mods",
   "title": "MOD",
-  "desc": "装 MOD · 启停 · 工坊 / Nexus",
+  "desc": "浏览 · 下载安装 · 已装管理 · 冲突预警",
   "icon": "extension",
   "accent": "#8b46ff",
   "order": 2,
-  "detail": "给游戏装 MOD：认目录、快速导入、启停、创意工坊与 Nexus。",
+  "detail": "按游戏浏览 Thunderstore / Smods 模组，直接下载安装；游戏库优先，装前检查冲突。",
   "builtin": true,
-  "channels": ["mods:"]
+  "channels": ["mods:"],
+  "version": "1.2.0",
+  "author": "拾光集"
 }

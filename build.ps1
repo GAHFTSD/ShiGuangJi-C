@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 #  ShiGuangJi C build script (ASCII only: Windows PowerShell 5.1 safe)
 #  Build host:  powershell -ExecutionPolicy Bypass -File build.ps1 -Only hello
 #  Output:      build\ShiGuangJi.exe + build\modules\*.dll + build\ui\
@@ -11,10 +11,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+# 版本号单一来源：改这里即可（package.ps1 与 src\host\sgj.h 需同步）
+# FILEVERSION 必须是 4 段 16 位整数，"1.1.0" 要补成 "1,1,0,0"，否则 rc.exe 报错
+$ver = "1.2.0"
+$verParts = $ver.Split('.')
+while ($verParts.Count -lt 4) { $verParts += "0" }
+$verComma = $verParts -join ","
 $build = Join-Path $root "build"
 $gen = Join-Path $build "gen"
 $modout = Join-Path $build "modules"
-$sdk = Join-Path $root "third_party\webview2"
 $cjson = Join-Path $root "third_party\cJSON"
 $vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) {
@@ -60,18 +65,19 @@ function Build-Host {
   if (Test-Path $icon) {
     $rc2 = Join-Path $gen "app.rc"
     $ic = $icon.Replace('\','\\')
-    $rc2Text = "#pragma code_page(65001)`r`nAPPICON ICON `"$ic`"`r`n1 VERSIONINFO`r`nFILEVERSION 1,0,0,0`r`nPRODUCTVERSION 1,0,0,0`r`nFILEOS 0x40004L`r`nFILETYPE 0x1L`r`nBEGIN`r`n  BLOCK `"StringFileInfo`"`r`n  BEGIN`r`n    BLOCK `"080404B0`"`r`n    BEGIN`r`n      VALUE `"FileDescription`", `"ShiGuangJi C Edition`"`r`n      VALUE `"FileVersion`", `"1.0.0`"`r`n      VALUE `"ProductName`", `"ShiGuangJi`"`r`n      VALUE `"ProductVersion`", `"1.0.0`"`r`n    END`r`n  END`r`n  BLOCK `"VarFileInfo`"`r`n  BEGIN`r`n    VALUE `"Translation`", 0x0804, 1200`r`n  END`r`nEND`r`n"
+    $rc2Text = "#pragma code_page(65001)`r`nAPPICON ICON `"$ic`"`r`n1 VERSIONINFO`r`nFILEVERSION $verComma`r`nPRODUCTVERSION $verComma`r`nFILEOS 0x40004L`r`nFILETYPE 0x1L`r`nBEGIN`r`n  BLOCK `"StringFileInfo`"`r`n  BEGIN`r`n    BLOCK `"080404B0`"`r`n    BEGIN`r`n      VALUE `"FileDescription`", `"ShiGuangJi C Edition`"`r`n      VALUE `"FileVersion`", `"$ver`"`r`n      VALUE `"ProductName`", `"ShiGuangJi`"`r`n      VALUE `"ProductVersion`", `"$ver`"`r`n    END`r`n  END`r`n  BLOCK `"VarFileInfo`"`r`n  BEGIN`r`n    VALUE `"Translation`", 0x0804, 1200`r`n  END`r`nEND`r`n"
     [System.IO.File]::WriteAllText($rc2, $rc2Text, (New-Object System.Text.UTF8Encoding($false)))
     $res += "rc /nologo /fo `"$gen\app.res`" `"$rc2`" && "
     $sources += ' "' + (Join-Path $gen "app.res") + '"'
   }
   $cmd = $res + "cl /nologo /std:c11 /utf-8 /W3 /O2 /MT /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE " +
-         "/I`"$root\src\host`" /I`"$cjson`" /I`"$sdk\include`" " +
+         "/I`"$root\src\host`" /I`"$cjson`" " +
          "/Fo`"$gen\\`" /Fe`"$build\ShiGuangJi.exe`" $sources " +
-         "/link /LIBPATH:`"$sdk\x64`" WebView2LoaderStatic.lib ole32.lib oleaut32.lib user32.lib shell32.lib shlwapi.lib " +
+         "/link ole32.lib oleaut32.lib user32.lib shell32.lib shlwapi.lib " +
          "advapi32.lib gdi32.lib winhttp.lib ws2_32.lib dwmapi.lib comdlg32.lib uuid.lib"
   Invoke-Batch "build-host" $cmd
-  Copy-Item (Join-Path $sdk "x64\WebView2Loader.dll") $build -Force
+  # 轻量版不再需要 WebView2Loader.dll；清掉旧产物，避免误以为还依赖 WebView2
+  Remove-Item (Join-Path $build "WebView2Loader.dll") -Force -ErrorAction SilentlyContinue
 }
 
 function Make-UiPack {
@@ -95,11 +101,19 @@ function Write-JsBundle([string]$id, [string[]]$parts) {
   return $out
 }
 
-function Build-Module([string]$id, [string[]]$jsParts, [string]$cssPath) {
+function Build-Module([string]$id, [string[]]$jsParts, [string]$cssPath, [string[]]$extraSources) {
   $manifest = Join-Path $root "src\modules\$id\module.json"
   $source = Join-Path $root "src\modules\$id\module.c"
   if (-not (Test-Path $source)) { Write-Host "skip $id (no module.c)" -ForegroundColor DarkGray; return }
   if (-not (Test-Path $manifest)) { throw "missing module.json for $id" }
+  $extra = ""
+  if ($extraSources) {
+    foreach ($e in $extraSources) {
+      $ef = Join-Path $root $e
+      if (-not (Test-Path $ef)) { throw "extra source not found: $ef" }
+      $extra += ' "' + $ef + '"'
+    }
+  }
   $js = Write-JsBundle $id $jsParts
   $rc = Join-Path $gen "$id.rc"
   # RC treats backslash as escape: double them in quoted paths
@@ -114,7 +128,7 @@ function Build-Module([string]$id, [string[]]$jsParts, [string]$cssPath) {
   $cmd = "rc /nologo /fo `"$gen\$id.res`" `"$rc`" && " +
          "cl /nologo /LD /std:c11 /utf-8 /W3 /O2 /MT /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE " +
          "/I`"$root\src\modules`" /I`"$root\src\host`" /I`"$cjson`" " +
-         "`"$source`" `"$root\src\modules\module_common.c`" `"$root\src\host\sgj.c`" `"$cjson\cJSON.c`" `"$gen\$id.res`" " +
+         "`"$source`" `"$root\src\modules\module_common.c`" `"$root\src\host\sgj.c`" `"$cjson\cJSON.c`"$extra `"$gen\$id.res`" " +
          "/Fo`"$gen\\`" /Fe`"$modout\$id.dll`" " +
          "/link user32.lib shell32.lib advapi32.lib ole32.lib comctl32.lib winhttp.lib bcrypt.lib"
   Invoke-Batch "build-$id" $cmd
@@ -134,17 +148,24 @@ if (-not $NoHost) { Build-Host }
 $mods = [ordered]@{
   "hello"   = @(@("src\modules\hello\renderer.js"), "src\modules\hello\style.css")
   "games"   = @(@("ui\js\modules\hidden.js", "ui\js\modules\games.js"), $null)
-  "mods"    = @(@("ui\js\modules\mods.js"), $null)
+  "mods"    = @(@("ui\js\modules\mods.js"), $null, @(
+                 "src\modules\mods\catalog.c",
+                 "src\modules\mods\providers.c",
+                 "src\modules\mods\download.c",
+                 "src\modules\mods\conflict.c"))
   "music"   = @(@("ui\js\modules\music.js"), $null)
   "netdisk" = @(@("ui\js\modules\netdisk.js"), $null)
   "browser" = @(@("src\modules\browser\renderer.js"), $null)
   "link"    = @(@("ui\js\modules\link.js"), $null)
   "photos"  = @(@("ui\js\modules\photos.js"), $null)
+  "player"  = @(@("src\modules\player\renderer.js"), "src\modules\player\style.css")
 }
 foreach ($id in $mods.Keys) {
   if ($Only -and $Only -ne $id) { continue }
   $spec = $mods[$id]
-  Build-Module $id $spec[0] $spec[1]
+  $extra = $null
+  if ($spec.Count -ge 3) { $extra = $spec[2] }
+  Build-Module $id $spec[0] $spec[1] $extra
 }
 
 Write-Host ""

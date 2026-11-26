@@ -7,10 +7,13 @@
  * ============================================================ */
 #include "../module_common.h"
 #include <wincrypt.h>
+#include <shlobj.h>
 
 static const char *g_manifest = NULL;
 static const char *g_js = NULL;
 static SgjModule g_mod;
+static cJSON *get_defaults(const char *key);
+static const char *json_txt(const cJSON *o, const char *key, const char *def);
 
 /* ---------------- 小工具 ---------------- */
 static char *M_id(void) {
@@ -42,6 +45,11 @@ static cJSON *ms_get_root(void) {
   return r;
 }
 static void ms_save(cJSON *r) { mod_store_set("music", r); }
+static void m_set(cJSON *o, const char *k, cJSON *v) {
+  if (!o || !k) { cJSON_Delete(v); return; }
+  cJSON_DeleteItemFromObjectCaseSensitive(o, k);
+  if (v) cJSON_AddItemToObject(o, k, v);
+}
 static void ms_emit(const char *reason) {
   cJSON *o = cJSON_CreateObject();
   cJSON_AddStringToObject(o, "reason", reason ? reason : "update");
@@ -655,6 +663,14 @@ static char *match_lrc(const char *audio, const char *title, const char *artist)
   sprintf(lrc, "%s.lrc", p);
   if (path_exists(lrc)) { free(p); free(dir); return lrc; }
   free(lrc); free(p);
+  /* 1b) 旧版下载器写成「音频全名 + .lrc」（X.flac.lrc）—— 库里已有这类文件，
+         认一下，别让用户手动改名（新一轮起改为写 X.lrc） */
+  char *full = path_join(dir, path_basename(audio));
+  char *lrc2 = (char *)xmalloc(strlen(full) + 5);
+  sprintf(lrc2, "%s.lrc", full);
+  free(full);
+  if (path_exists(lrc2)) { free(dir); return lrc2; }
+  free(lrc2);
   /* 2) 库级索引：同名 / 标题 / 标题-歌手 */
   char *n1 = norm_name(stem);
   char *n2 = title && *title ? norm_name(title) : NULL;
@@ -714,6 +730,90 @@ static int path_under(const char *path, const char *root) {
   size_t n = strlen(root);
   if (_strnicmp(path, root, n)) return 0;
   return path[n] == 0 || path[n] == '\\' || path[n] == '/';
+}
+
+/* ---------------- 封面兜底：同目录图片 → 网易云专辑图 ----------------
+   内嵌封面由 sniff_meta 读；很多从网盘/网站下的 FLAC 没有内嵌图，
+   这时先找同目录 cover/folder/front，再按 歌名+歌手 查一次专辑封面。 */
+static char *cover_url_of(const char *path) {
+  size_t n = strlen(path);
+  char *u = (char *)xmalloc(n + 12);
+  sprintf(u, "file:///%s", path);
+  for (char *p = u + 8; *p; p++) if (*p == '\\') *p = '/';
+  return u;
+}
+static char *folder_cover_for(const char *audio_path) {
+  char *dir = path_dirname(audio_path);
+  const char *names[] = { "cover.jpg", "folder.jpg", "front.jpg", "album.jpg",
+    "Cover.jpg", "Folder.jpg", "封面.jpg", "cover.png", "folder.png", "front.png", NULL };
+  for (int i = 0; names[i]; i++) {
+    char *p = path_join(dir, names[i]);
+    if (path_exists(p)) { char *u = cover_url_of(p); free(p); free(dir); return u; }
+    free(p);
+  }
+  free(dir);
+  return NULL;
+}
+static char *online_cover_for(const char *path, const char *title, const char *artist) {
+  if (!title || !*title) return NULL;
+  char q[512];
+  snprintf(q, sizeof(q), "%s %s", title, artist ? artist : "");
+  char *enc = url_encode(q);
+  if (!enc) return NULL;
+  size_t cap = strlen(enc) + 128;
+  char *url = (char *)xmalloc(cap);
+  snprintf(url, cap, "https://music.163.com/api/search/get/web?s=%s&type=1&limit=3&offset=0", enc);
+  int status = 0;
+  char *body = g_host->http_request("GET", url,
+      "Accept: application/json\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n",
+      NULL, 0, 3500, &status, NULL);
+  free(url); free(enc);
+  if (!body) return NULL;
+  long album_id = 0;
+  if (status == 200) {
+    cJSON *j = cJSON_Parse(body);
+    cJSON *songs = j ? cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "result"), "songs") : NULL;
+    cJSON *s0 = cJSON_GetArrayItem(songs, 0);
+    cJSON *al = s0 ? cJSON_GetObjectItemCaseSensitive(s0, "album") : NULL;
+    album_id = (long)json_num(al, "id", 0);
+    cJSON_Delete(j);
+  }
+  g_host->dealloc(body);
+  if (album_id <= 0) return NULL;
+  url = (char *)xmalloc(cap);
+  snprintf(url, cap, "https://music.163.com/api/v1/album/%ld", album_id);
+  status = 0;
+  body = g_host->http_request("GET", url,
+      "Accept: application/json\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n",
+      NULL, 0, 3500, &status, NULL);
+  free(url);
+  if (!body) return NULL;
+  char *pic = NULL;
+  if (status == 200) {
+    cJSON *j = cJSON_Parse(body);
+    cJSON *al = j ? cJSON_GetObjectItemCaseSensitive(j, "album") : NULL;
+    const char *p = al ? json_str(al, "picUrl", "") : "";
+    if (*p) pic = xstrdup(p);
+    cJSON_Delete(j);
+  }
+  g_host->dealloc(body);
+  if (!pic) return NULL;
+  status = 0;
+  size_t ilen = 0;
+  unsigned char *img = (unsigned char *)g_host->http_request("GET", pic,
+      "Accept: image/*\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n",
+      NULL, 0, 5000, &status, &ilen);
+  free(pic);
+  if (!img || status != 200 || ilen < 500) { if (img) g_host->dealloc(img); return NULL; }
+  char key[160];
+  unsigned long long h = 1469598103934665603ULL;
+  for (const char *p = path; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+  snprintf(key, sizeof(key), "online_%016llx", h);
+  char *cp = cover_path_for(key, img, ilen, "image/jpeg");
+  g_host->dealloc(img);
+  char *u = cp ? cover_url_of(cp) : NULL;
+  free(cp);
+  return u;
 }
 
 static cJSON *track_json(const char *path, TrackMeta *m, const char *lrc_path) {
@@ -782,6 +882,7 @@ static cJSON *M_scan(void) {
   }
   /* 补封面（库里空封面 / 缓存被清） */
   int covers = 0;
+  int online_budget = 8;
   cJSON_ArrayForEach(t, keep) {
     const char *cv = json_str(t, "cover", "");
     int need = 0;
@@ -792,8 +893,20 @@ static cJSON *M_scan(void) {
       free(p);
     }
     if (!need) continue;
-    TrackMeta m; sniff_meta(json_str(t, "path", ""), &m);
-    if (m.cover[0]) { cJSON_DeleteItemFromObjectCaseSensitive(t, "cover"); cJSON_AddStringToObject(t, "cover", m.cover); covers++; }
+    const char *tp = json_str(t, "path", "");
+    TrackMeta m; sniff_meta(tp, &m);
+    char *gotcv = m.cover[0] ? xstrdup(m.cover) : folder_cover_for(tp);
+    if (!gotcv && online_budget > 0) {
+      gotcv = online_cover_for(tp, m.title[0] ? m.title : json_str(t, "title", ""),
+                               m.artist[0] ? m.artist : json_str(t, "artist", ""));
+      online_budget--;
+    }
+    if (gotcv) {
+      cJSON_DeleteItemFromObjectCaseSensitive(t, "cover");
+      cJSON_AddStringToObject(t, "cover", gotcv);
+      covers++;
+      free(gotcv);
+    }
   }
   cJSON_DeleteItemFromObjectCaseSensitive(root, "tracks");
   cJSON_AddItemToObject(root, "tracks", keep);
@@ -814,6 +927,623 @@ static cJSON *M_scan(void) {
   cJSON_AddNumberToObject(out, "pruned", pruned);
   cJSON_AddNumberToObject(out, "pending", pending);
   cJSON_AddNumberToObject(out, "covers", covers);
+  return out;
+}
+
+/* ---------------- 网站抓取 / 服务器浏览 / 下载 ---------------- */
+static int url_audio_ext(const char *u) {
+  if (!u) return 0;
+  char tmp[2048];
+  size_t n = 0;
+  for (const char *p = u; *p && n + 1 < sizeof(tmp); p++) {
+    if (*p == '?' || *p == '#') break;
+    tmp[n++] = *p;
+  }
+  tmp[n] = 0;
+  const char *e = path_ext(tmp);
+  const char *ok[] = { "mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "ape", "wma", "aiff", "aif", "dsf", "dff", "alac", NULL };
+  for (int i = 0; ok[i]; i++) if (!_stricmp(e, ok[i])) return 1;
+  return 0;
+}
+static int url_netdisk(const char *u) {
+  const char *hosts[] = { "pan.baidu.com", "pan.quark.cn", "aliyundrive.com", "alipan.com",
+    "pan.xunlei.com", "115.com", "lanzou", "cloud.189.cn", "weiyun.com", "mega.nz",
+    "drive.google.com", "1drv.ms", "dropbox.com", NULL };
+  for (int i = 0; hosts[i]; i++) if (u && strstr(u, hosts[i])) return 1;
+  return 0;
+}
+static char *url_resolve(const char *base, const char *href) {
+  if (!href || !*href) return NULL;
+  if (!_strnicmp(href, "http://", 7) || !_strnicmp(href, "https://", 8)) return xstrdup(href);
+  if (!strncmp(href, "//", 2)) {
+    const char *sc = strstr(base, "://");
+    if (!sc) return NULL;
+    char *r = (char *)xmalloc(strlen(base) + strlen(href) + 4);
+    size_t n = (size_t)(sc - base) + 1;
+    memcpy(r, base, n); r[n] = 0;
+    strcat(r, href);
+    return r;
+  }
+  const char *sc = strstr(base, "://");
+  if (!sc) return xstrdup(href);
+  const char *host = sc + 3;
+  const char *slash = strchr(host, '/');
+  if (href[0] == '/') {
+    size_t n = slash ? (size_t)(slash - base) : strlen(base);
+    char *r = (char *)xmalloc(n + strlen(href) + 2);
+    memcpy(r, base, n); r[n] = 0;
+    strcat(r, href);
+    return r;
+  }
+  char *b = xstrdup(base);
+  char *q = strpbrk(b, "?#");
+  if (q) *q = 0;
+  char *last = strrchr(b, '/');
+  if (!last || (slash && last < slash)) {
+    free(b); b = (char *)xmalloc(strlen(base) + 2);
+    snprintf(b, strlen(base) + 2, "%s/", base);
+    last = b + strlen(b) - 1;
+  }
+  last[1] = 0;
+  while (!strncmp(href, "./", 2)) href += 2;
+  char *r = (char *)xmalloc(strlen(b) + strlen(href) + 2);
+  sprintf(r, "%s%s", b, href);
+  free(b);
+  return r;
+}
+static int audio_has(cJSON *arr, const char *url) {
+  cJSON *it = NULL;
+  cJSON_ArrayForEach(it, arr) if (!strcmp(json_txt(it, "url", ""), url)) return 1;
+  return 0;
+}
+static void add_audio_link(cJSON *audio, cJSON *netdisk, const char *base, const char *href) {
+  if (!href || !*href) return;
+  char *u = url_resolve(base, href);
+  if (!u) return;
+  if (url_audio_ext(u)) {
+    if (!audio_has(audio, u)) {
+      char *clean = xstrdup(u);
+      char *q = strpbrk(clean, "?#"); if (q) *q = 0;
+      const char *bn = path_basename(clean);
+      char *dn = url_decode(bn && *bn ? bn : "track");
+      cJSON *o = cJSON_CreateObject();
+      cJSON_AddStringToObject(o, "url", u);
+      cJSON_AddStringToObject(o, "name", dn && *dn ? dn : "track");
+      cJSON_AddItemToArray(audio, o);
+      free(dn); free(clean);
+    }
+  } else if (url_netdisk(u)) {
+    cJSON *it = NULL;
+    int dup = 0;
+    cJSON_ArrayForEach(it, netdisk) if (!strcmp(json_txt(it, "url", ""), u)) { dup = 1; break; }
+    if (!dup) {
+      cJSON *o = cJSON_CreateObject();
+      cJSON_AddStringToObject(o, "url", u);
+      cJSON_AddItemToArray(netdisk, o);
+    }
+  }
+  free(u);
+}
+static void collect_links(const char *base, const char *body, cJSON *audio, cJSON *netdisk) {
+  if (!body) return;
+  const char *keys[] = { "href=", "src=", "data-src=", "data-url=", "file:", NULL };
+  for (int k = 0; keys[k]; k++) {
+    const char *p = body;
+    while ((p = strstr(p, keys[k])) != NULL) {
+      p += strlen(keys[k]);
+      while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'') p++;
+      const char *e = p;
+      while (*e && *e != '"' && *e != '\'' && *e != ' ' && *e != '<' && *e != '>' && *e != '\n' && *e != '\r') e++;
+      if (e > p) {
+        char *v = xstrndup(p, (size_t)(e - p));
+        /* HTML 实体 */
+        for (char *x = v; *x; x++) if (!strncmp(x, "&amp;", 5)) { *x = '&'; memmove(x + 1, x + 5, strlen(x + 5) + 1); }
+        add_audio_link(audio, netdisk, base, v);
+        free(v);
+      }
+      p = e;
+    }
+  }
+  /* SPA / JS 里的裸 URL */
+  const char *p = body;
+  while ((p = strstr(p, "http")) != NULL) {
+    if (_strnicmp(p, "http://", 7) && _strnicmp(p, "https://", 8)) { p += 4; continue; }
+    const char *e = p;
+    while (*e && *e != '"' && *e != '\'' && *e != ' ' && *e != '<' && *e != '>' && *e != ')' && *e != ']' && *e != '\n' && *e != '\r') e++;
+    if (e > p) {
+      char *v = xstrndup(p, (size_t)(e - p));
+      add_audio_link(audio, netdisk, base, v);
+      free(v);
+    }
+    p = e;
+  }
+}
+static int crawl_one(const char *url, cJSON *audio, cJSON *netdisk, char **err) {
+  int status = 0;
+  char *body = g_host->http_request("GET", url,
+      "Accept: text/html,application/json,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0\r\n",
+      NULL, 0, 15000, &status, NULL);
+  if (!body) { if (err) *err = xstrdup("打不开"); return 0; }
+  int reached = status == 200;
+  if (reached) collect_links(url, body, audio, netdisk);
+  g_host->dealloc(body);
+  if (!reached && err) { char b[64]; snprintf(b, sizeof(b), "HTTP %d", status); *err = xstrdup(b); }
+  return reached;
+}
+static void sanitize_filename(char *s) {
+  for (char *p = s; *p; p++) if (strchr("<>:\"/\\|?*", *p) || (unsigned char)*p < 32) *p = '_';
+  if (!*s) strcpy(s, "track");
+}
+static char *download_dir(void) {
+  cJSON *src = get_defaults("source");
+  char *d = *json_str(src, "dir", "") ? xstrdup(json_str(src, "dir", "")) : NULL;
+  cJSON_Delete(src);
+  if (d) return d;
+  cJSON *root = ms_get_root();
+  cJSON *roots = cJSON_GetObjectItemCaseSensitive(root, "roots");
+  cJSON *r0 = cJSON_GetArrayItem(roots, 0);
+  if (cJSON_IsString(r0) && r0->valuestring[0]) d = xstrdup(r0->valuestring);
+  cJSON_Delete(root);
+  if (d) return d;
+  char *music = special_folder(CSIDL_MYMUSIC);
+  d = path_join(music && *music ? music : mod_data_dir(), "拾光集下载");
+  free(music);
+  return d;
+}
+static void add_downloaded_track(const char *path) {
+  cJSON *root = ms_get_root();
+  cJSON *tracks = cJSON_GetObjectItemCaseSensitive(root, "tracks");
+  cJSON *it = NULL;
+  cJSON_ArrayForEach(it, tracks) if (!strcmp(json_str(it, "path", ""), path)) { cJSON_Delete(root); return; }
+  TrackMeta m; sniff_meta(path, &m);
+  char *lrc = match_lrc(path, m.title, m.artist);
+  cJSON *o = track_json(path, &m, lrc ? lrc : "");
+  free(lrc);
+  if (!m.cover[0]) {
+    char *fc = folder_cover_for(path);
+    if (!fc) fc = online_cover_for(path, m.title[0] ? m.title : path_basename(path),
+                                   m.artist[0] ? m.artist : "");
+    if (fc) { cJSON_DeleteItemFromObjectCaseSensitive(o, "cover"); cJSON_AddStringToObject(o, "cover", fc); free(fc); }
+  }
+  cJSON_AddItemToArray(tracks, o);
+  ms_save(root);
+  cJSON_Delete(root);
+  ms_emit("download");
+}
+/* out_path 非空时回填「实际落盘路径」（可能加了 " (2)" 这类防重名后缀） */
+static int download_one_ex(const char *url, const char *name, const char *dir, char **out_path) {
+  if (out_path) *out_path = NULL;
+  int status = 0;
+  size_t len = 0;
+  unsigned char *body = (unsigned char *)g_host->http_request("GET", url,
+      "Accept: audio/*,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0\r\n", NULL, 0, 180000, &status, &len);
+  if (!body) return 0;
+  int ok = status == 200 && len > 1024;
+  if (ok) {
+    unsigned char c0 = body[0];
+    if (c0 == '<' || (len > 4 && !memcmp(body, "<?xml", 5)) || (len > 15 && !memcmp(body, "<!DOCTYPE", 9))) ok = 0;
+  }
+  if (!ok) { g_host->dealloc(body); return 0; }
+  char fn[MAX_PATH];
+  snprintf(fn, sizeof(fn), "%s", name && *name ? name : path_basename(url));
+  sanitize_filename(fn);
+  const char *ext = path_ext(fn);
+  if (!*ext) {
+    const char *ue = path_ext(url);
+    if (*ue) { size_t n = strlen(fn); snprintf(fn + n, sizeof(fn) - n, ".%s", ue); }
+    else strncat(fn, ".mp3", sizeof(fn) - strlen(fn) - 1);
+  }
+  char *dest = path_join(dir, fn);
+  if (path_exists(dest)) {
+    /* 防重名：加序号 */
+    for (int i = 2; i < 100; i++) {
+      char base[MAX_PATH]; snprintf(base, sizeof(base), "%s", fn);
+      char *dot = strrchr(base, '.');
+      char cand[MAX_PATH];
+      if (dot) { *dot = 0; snprintf(cand, sizeof(cand), "%s (%d).%s", base, i, dot + 1); }
+      else snprintf(cand, sizeof(cand), "%s (%d)", base, i);
+      char *nd = path_join(dir, cand);
+      if (!path_exists(nd)) { free(dest); dest = nd; break; }
+      free(nd);
+    }
+  }
+  int wrote = file_write_all(dest, body, len);
+  g_host->dealloc(body);
+  if (!wrote) { free(dest); return 0; }
+  add_downloaded_track(dest);
+  if (out_path) *out_path = dest;   /* 所有权转给调用方 */
+  else free(dest);
+  return 1;
+}
+static int download_one(const char *url, const char *name, const char *dir) {
+  return download_one_ex(url, name, dir, NULL);
+}
+
+static int text_same(const char *a, const char *b) {
+  if (!a || !b) return 0;
+  char *x = str_lower(a), *y = str_lower(b);
+  for (char *p = x; *p; p++) if (*p == ' ' || *p == '\t') memmove(p, p + 1, strlen(p));
+  for (char *p = y; *p; p++) if (*p == ' ' || *p == '\t') memmove(p, p + 1, strlen(p));
+  int same = !strcmp(x, y);
+  free(x); free(y);
+  return same;
+}
+/* 按歌名+歌手在音乐库里找已有的曲目（每日推荐去重用） */
+static int library_has(const char *title, const char *artist) {
+  if (!title || !*title) return 0;
+  cJSON *root = ms_get_root();
+  cJSON *tracks = cJSON_GetObjectItemCaseSensitive(root, "tracks");
+  int hit = 0;
+  cJSON *it = NULL;
+  cJSON_ArrayForEach(it, tracks) {
+    if (text_same(json_str(it, "title", ""), title)) {
+      if (!artist || !*artist || text_same(json_str(it, "artist", ""), artist)) { hit = 1; break; }
+    }
+  }
+  cJSON_Delete(root);
+  return hit;
+}
+
+/* ============================================================
+ *  多站合一音源（走同一套三接口协议的站点，域名由用户自己填）
+ * ------------------------------------------------------------
+ *  站点前端是 SPA，页面源码里没有任何音频直链 —— 老的「抓页面 href」
+ *  那套在这里必然 0 命中（界面报「站点没搜到这首歌」就是这个原因）。
+ *  真实协议是三个 POST：
+ *    POST /ajax.php?act=search   platform,keyword,page,size
+ *         → data.list[] 每项带 minfo[]（level/bitrate/format/size）、time、sign
+ *    POST /ajax.php?act=getUrl   platform,songid,format,bitrate,time,sign
+ *         → data.url 临时直链（带时效，约 1 小时，所以不缓存落盘）
+ *    POST /ajax.php?act=getLyric platform,songid,time,sign  → data = lrc 文本
+ *  🔴 sign 是搜索返回的，必须原样回传；自己拼不出来。
+ *  🔴 直链在 other-*.kuwo.cn 这类第三方 CDN 上，下载要带 UA，否则 403。
+ * ============================================================ */
+/* 🔴 发布版不内置任何第三方音源站：默认空，由用户在「设置 → 音乐 → 下载源」自己填。
+   未配置时 hicn_post 直接返回明确错误，不发任何请求。 */
+#define HICN_HOST_DEFAULT ""
+#define HICN_NO_HOST "未配置音乐下载源：请到「设置 → 音乐 → 下载源 → 搜索地址」填写站点域名"
+#define HICN_UA "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+/* 站点返回的字段有时是数字、有时是字符串（time / bitrate 都见过两种），
+   直接 json_str 读数字会拿到默认值 0 → getUrl 报「请求已过期」，所以统一走这个。
+   ⚠️ 数字分支写进一块静态缓冲：本模块调用都是单线程串行，够用且不泄漏。 */
+static const char *json_txt(const cJSON *o, const char *key, const char *def) {
+  static char numbuf[4][64];
+  static int slot = 0;
+  const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+  if (!v) return def;
+  if (cJSON_IsString(v) && v->valuestring) return v->valuestring;
+  if (cJSON_IsNumber(v)) {
+    char *b = numbuf[slot]; slot = (slot + 1) & 3;
+    if (v->valuedouble == (double)v->valueint) snprintf(b, 64, "%d", v->valueint);
+    else snprintf(b, 64, "%.0f", v->valuedouble);
+    return b;
+  }
+  return def;
+}
+
+static char *hicn_host(void) {
+  cJSON *s = get_defaults("source");
+  /* 优先读专用的 host；没填就退到「搜索地址」里的第一条（用户在设置页填的）
+     —— 这样不新增界面字段也能用，在搜索地址里填站点域名即可。 */
+  const char *h = json_str(s, "host", "");
+  char *cand = NULL;
+  if (!h || !*h) {
+    cJSON *sites = cJSON_GetObjectItemCaseSensitive(s, "sites");
+    cJSON *first = cJSON_IsArray(sites) ? cJSON_GetArrayItem(sites, 0) : NULL;
+    if (cJSON_IsString(first) && first->valuestring[0]) cand = xstrdup(first->valuestring);
+  }
+  char *r = cand ? cand : xstrdup(h && *h ? h : HICN_HOST_DEFAULT);
+  cJSON_Delete(s);
+  /* 只留主机，容忍用户贴成 https://xxx/ 或带路径 */
+  char *p = strstr(r, "://"); if (p) memmove(r, p + 3, strlen(p + 3) + 1);
+  for (char *q = r; *q; q++) {
+    if (*q == '/' || *q == ' ' || *q == '\r' || *q == '\n' || *q == '?') { *q = 0; break; }
+  }
+  /* 只认域名形态；填成带 {q} 的搜索结果页模板就当没填 —— 返回空串，由 hicn_post 报「未配置」 */
+  if (!*r || strchr(r, '{') || strchr(r, '%')) { free(r); r = xstrdup(""); }
+  return r;
+}
+/* POST ajax.php?act=xxx，body 是已编码好的 k=v&k=v */
+static cJSON *hicn_post(const char *act, const char *body, char **err) {
+  char *host = hicn_host();
+  /* 没配下载源就到此为止：不拼 URL、不发请求、不留猜错的痕迹 */
+  if (!*host) {
+    free(host);
+    if (err) *err = xstrdup(HICN_NO_HOST);
+    return NULL;
+  }
+  char url[512];
+  snprintf(url, sizeof(url), "https://%s/ajax.php?act=%s", host, act);
+  char headers[1024];
+  snprintf(headers, sizeof(headers),
+      "Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\n"
+      "Accept: application/json, text/plain, */*\r\n"
+      "Origin: https://%s\r\nReferer: https://%s/\r\n"
+      "X-Requested-With: XMLHttpRequest\r\nUser-Agent: %s\r\n",
+      host, host, HICN_UA);
+  int status = 0;
+  size_t len = 0;
+  char *resp = g_host->http_request("POST", url, headers, body, body ? strlen(body) : 0, 20000, &status, &len);
+  free(host);
+  if (!resp) { if (err) *err = xstrdup("音源站打不开（网络不通或被墙）"); return NULL; }
+  if (status != 200) {
+    if (err) { char b[80]; snprintf(b, sizeof(b), "音源站返回 HTTP %d", status); *err = xstrdup(b); }
+    g_host->dealloc(resp);
+    return NULL;
+  }
+  cJSON *j = cJSON_Parse(resp);
+  g_host->dealloc(resp);
+  if (!cJSON_IsObject(j)) {
+    if (j) cJSON_Delete(j);
+    if (err) *err = xstrdup("音源站返回的不是 JSON（可能被反爬拦截）");
+    return NULL;
+  }
+  cJSON *code = cJSON_GetObjectItemCaseSensitive(j, "code");
+  if (!cJSON_IsNumber(code) || code->valueint != 0) {
+    if (err) *err = xstrdup(json_str(j, "msg", "音源站返回异常"));
+    cJSON_Delete(j);
+    return NULL;
+  }
+  return j;
+}
+/* 在 minfo[] 里挑一档：want 是音质偏好（highest/lossless/high/standard）
+ * 🔴 bitrate 用 json_num 直接取数字 —— 别 atoi(json_txt(...))：json_txt 的数字分支
+ *    用同一块静态缓冲，循环里连续取会把上一次的值覆盖掉。 */
+static int fmt_lossless(const char *fmt) {
+  return fmt && (!_stricmp(fmt, "flac") || !_stricmp(fmt, "ape") || !_stricmp(fmt, "wav") ||
+                 !_stricmp(fmt, "alac") || !_stricmp(fmt, "aiff") || !_stricmp(fmt, "dsf"));
+}
+/* bitrate 可能是数字也可能是字符串 "2000" —— 两种都取到数 */
+static int json_int_of(const cJSON *o, const char *key) {
+  const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+  if (cJSON_IsNumber(v)) return v->valueint;
+  if (cJSON_IsString(v) && v->valuestring) return atoi(v->valuestring);
+  return 0;
+}
+static cJSON *hicn_pick_minfo(cJSON *song, const char *want) {
+  cJSON *minfo = cJSON_GetObjectItemCaseSensitive(song, "minfo");
+  if (!cJSON_IsArray(minfo)) return NULL;
+  int want_lossless = 1;
+  if (want && (!strcmp(want, "high") || !strcmp(want, "standard") || !strcmp(want, "mp3"))) want_lossless = 0;
+  cJSON *best = NULL, *x = NULL;
+  int best_br = -1;
+  cJSON_ArrayForEach(x, minfo) {
+    int lossless = fmt_lossless(json_txt(x, "format", ""));
+    if (want_lossless ? !lossless : lossless) continue;
+    int br = json_int_of(x, "bitrate");
+    if (br > best_br) { best = x; best_br = br; }
+  }
+  /* 想要无损但没有无损档 → 退回最好的有损档（宁可有声，不要报错） */
+  if (!best) {
+    best_br = -1;
+    cJSON_ArrayForEach(x, minfo) {
+      int br = json_int_of(x, "bitrate");
+      if (br > best_br) { best = x; best_br = br; }
+    }
+  }
+  return best;
+}
+/* 搜一首：out 里塞 song 对象（id/name/artist/minfo/time/sign），返回 1 命中 */
+static int hicn_search(const char *keyword, const char *platform, cJSON **out_song, char **err) {
+  if (!keyword || !*keyword) return 0;
+  char *enc = url_encode(keyword);
+  char *body = (char *)xmalloc(strlen(keyword) * 3 + 128);
+  sprintf(body, "platform=%s&keyword=%s&page=1&size=10", platform && *platform ? platform : "kuwo", enc ? enc : "");
+  free(enc);
+  cJSON *j = hicn_post("search", body, err);
+  free(body);
+  if (!j) return 0;
+  cJSON *data = cJSON_GetObjectItemCaseSensitive(j, "data");
+  cJSON *list = data ? cJSON_GetObjectItemCaseSensitive(data, "list") : NULL;
+  cJSON *first = cJSON_IsArray(list) ? cJSON_GetArrayItem(list, 0) : NULL;
+  if (!cJSON_IsObject(first)) {
+    if (err) *err = xstrdup("站点没搜到这首歌");
+    cJSON_Delete(j);
+    return 0;
+  }
+  if (out_song) *out_song = cJSON_Duplicate(first, 1);
+  cJSON_Delete(j);
+  return 1;
+}
+/* 取直链：成功返回 malloc 字符串 */
+static char *hicn_get_url(cJSON *song, const char *want_quality, const char *name, char **err) {
+  cJSON *mi = hicn_pick_minfo(song, want_quality);
+  if (!mi) { if (err) *err = xstrdup("这首歌没有可用音质"); return NULL; }
+  char *encn = url_encode(name && *name ? name : json_txt(song, "name", ""));
+  free(encn);
+  /* 🔴🔴 这里绝不能直接把多个 json_txt(...) 塞进一个 snprintf 的实参表：
+     json_txt 的数字分支共用静态缓冲，而 C 标准不保证实参求值顺序
+     （MSVC 从右往左）→ 后求值的会把前面的覆盖掉，结果 time=0、
+     getUrl 一律返回「请求已过期」。必须先各自落到独立变量里。 */
+  char sid[64], sfmt[16], sbr[16], stime[32], ssign[128];
+  snprintf(sid, sizeof(sid), "%s", json_txt(song, "id", ""));
+  snprintf(sfmt, sizeof(sfmt), "%s", json_txt(mi, "format", "mp3"));
+  snprintf(sbr, sizeof(sbr), "%s", json_txt(mi, "bitrate", "320"));
+  snprintf(stime, sizeof(stime), "%s", json_txt(song, "time", "0"));
+  snprintf(ssign, sizeof(ssign), "%s", json_txt(song, "sign", ""));
+  char body[1024];
+  snprintf(body, sizeof(body),
+      "platform=%s&songid=%s&format=%s&bitrate=%s&time=%s&sign=%s",
+      "kuwo", sid, sfmt, sbr, stime, ssign);
+  cJSON *j = hicn_post("getUrl", body, err);
+  if (!j) return NULL;
+  cJSON *data = cJSON_GetObjectItemCaseSensitive(j, "data");
+  const char *u = data ? json_str(data, "url", "") : "";
+  char *r = *u ? xstrdup(u) : NULL;
+  if (!r && err) *err = xstrdup("站点没给直链（可能版权限制）");
+  cJSON_Delete(j);
+  return r;
+}
+/* 整首下载：搜索 → 取直链 → 落盘 → 入库。返回 1 成功 */
+static int hicn_download_ex(const char *title, const char *artist, const char *dir,
+                            const char *platform, const char *quality, char **err, char **out_path) {
+  if (out_path) *out_path = NULL;
+  char kw[512];
+  if (artist && *artist) snprintf(kw, sizeof(kw), "%s %s", title ? title : "", artist);
+  else snprintf(kw, sizeof(kw), "%s", title ? title : "");
+  cJSON *song = NULL;
+  if (!hicn_search(kw, platform, &song, err)) {
+    /* 带歌手搜不到时，退一步只用歌名 */
+    if (artist && *artist && !hicn_search(title, platform, &song, err)) return 0;
+    if (!song) return 0;
+  }
+  char *u = hicn_get_url(song, quality, title, err);
+  if (!u) { cJSON_Delete(song); return 0; }
+  cJSON *mi = hicn_pick_minfo(song, quality);
+  char fn[MAX_PATH];
+  snprintf(fn, sizeof(fn), "%s.%s",
+      (artist && *artist) ? title : json_str(song, "name", title ? title : "track"),
+      mi ? json_txt(mi, "format", "mp3") : "mp3");
+  if (artist && *artist) {
+    /* 「歌手 - 歌名」是曲库里最常见的命名，方便后续匹配 */
+    snprintf(fn, sizeof(fn), "%s - %s.%s", artist, title ? title : "", mi ? json_txt(mi, "format", "mp3") : "mp3");
+  }
+  int ok = download_one_ex(u, fn, dir, out_path);
+  if (!ok && err) {
+    /* 区分「直链过期/403」和「写盘失败」——前端提示才有意义 */
+    *err = xstrdup("直链下载失败（链接已过期或 CDN 拒绝）");
+  }
+  free(u);
+  cJSON_Delete(song);
+  return ok;
+}
+static int hicn_download(const char *title, const char *artist, const char *dir,
+                         const char *platform, const char *quality, char **err) {
+  return hicn_download_ex(title, artist, dir, platform, quality, err, NULL);
+}
+/* 取歌词正文（站点有就返回 lrc 文本，没有返回 NULL，不报错） */
+static char *hicn_get_lyric(cJSON *song) {
+  char sid[64], stime[32], ssign[128];
+  snprintf(sid, sizeof(sid), "%s", json_txt(song, "id", ""));
+  snprintf(stime, sizeof(stime), "%s", json_txt(song, "time", "0"));
+  snprintf(ssign, sizeof(ssign), "%s", json_txt(song, "sign", ""));
+  char body[512];
+  snprintf(body, sizeof(body), "platform=kuwo&songid=%s&time=%s&sign=%s", sid, stime, ssign);
+  char *err = NULL;
+  cJSON *j = hicn_post("getLyric", body, &err);
+  free(err);
+  if (!j) return NULL;
+  cJSON *data = cJSON_GetObjectItemCaseSensitive(j, "data");
+  char *r = cJSON_IsString(data) && data->valuestring[0] ? xstrdup(data->valuestring) : NULL;
+  cJSON_Delete(j);
+  return r;
+}
+
+/* ---------------- 公开歌单（网易云分享链接，不需要登录） ---------------- */
+static cJSON *local_track_match(const char *title, const char *artist, const char **how) {
+  cJSON *root = ms_get_root();
+  cJSON *tracks = cJSON_GetObjectItemCaseSensitive(root, "tracks");
+  cJSON *best = NULL;
+  cJSON *t = NULL;
+  cJSON_ArrayForEach(t, tracks) {
+    const char *lt = json_str(t, "title", "");
+    const char *la = json_str(t, "artist", "");
+    if (text_same(title, lt)) {
+      if (!*artist || text_same(artist, la) || strstr(la, artist) || strstr(artist, la)) {
+        best = cJSON_Duplicate(t, 1);
+        if (how) *how = "标题 + 歌手";
+        break;
+      }
+      if (!best) { best = cJSON_Duplicate(t, 1); if (how) *how = "标题"; }
+    }
+  }
+  cJSON_Delete(root);
+  return best;
+}
+static char *login_cookie(const char *platform) {
+  cJSON *root = ms_get_root();
+  cJSON *logins = cJSON_GetObjectItemCaseSensitive(root, "logins");
+  cJSON *lg = cJSON_GetObjectItemCaseSensitive(logins, platform);
+  char *cookie = *json_str(lg, "cookie", "") ? xstrdup(json_str(lg, "cookie", "")) : NULL;
+  cJSON_Delete(root);
+  return cookie;
+}
+static char *playlist_id_of(const char *link) {
+  const char *p = link ? strstr(link, "id=") : NULL;
+  if (p) p += 3;
+  else if (link) p = strstr(link, "playlist/");
+  if (p && !strncmp(p, "playlist/", 9)) p += 9;
+  if (!p) return NULL;
+  int n = 0;
+  while (p[n] >= '0' && p[n] <= '9') n++;
+  return n ? xstrndup(p, (size_t)n) : NULL;
+}
+static cJSON *online_playlist_preview(const char *link) {
+  char *pid = playlist_id_of(link);
+  if (!pid) return NULL;
+  size_t cap = strlen(pid) + 160;
+  char *url = (char *)xmalloc(cap);
+  snprintf(url, cap, "https://music.163.com/api/v6/playlist/detail?id=%s&n=1000", pid);
+  int status = 0;
+  char *ck = login_cookie("netease");
+  size_t hcap = (ck ? strlen(ck) : 0) + 160;
+  char *headers = (char *)xmalloc(hcap);
+  if (ck && *ck) snprintf(headers, hcap, "Cookie: %s\r\nAccept: application/json\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n", ck);
+  else snprintf(headers, hcap, "Accept: application/json\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n");
+  free(ck);
+  char *body = g_host->http_request("GET", url, headers,
+      NULL, 0, 8000, &status, NULL);
+  free(headers);
+  free(url); free(pid);
+  if (!body || status != 200) { if (body) g_host->dealloc(body); return NULL; }
+  cJSON *j = cJSON_Parse(body);
+  g_host->dealloc(body);
+  cJSON *pl = j ? cJSON_GetObjectItemCaseSensitive(j, "playlist") : NULL;
+  if (!cJSON_IsObject(pl)) { cJSON_Delete(j); return NULL; }
+  cJSON *out = cJSON_CreateObject();
+  cJSON_AddStringToObject(out, "name", json_str(pl, "name", "在线歌单"));
+  cJSON_AddStringToObject(out, "cover", json_str(pl, "coverImgUrl", ""));
+  cJSON *cr = cJSON_GetObjectItemCaseSensitive(pl, "creator");
+  cJSON_AddStringToObject(out, "creator", cr ? json_str(cr, "nickname", "") : "");
+  cJSON *src = cJSON_CreateObject();
+  cJSON_AddStringToObject(src, "link", link);
+  cJSON_AddStringToObject(src, "platform", "netease");
+  cJSON_AddStringToObject(src, "platformName", "网易云音乐");
+  cJSON_AddItemToObject(out, "source", src);
+  cJSON *tracks = cJSON_GetObjectItemCaseSensitive(pl, "tracks");
+  int total = cJSON_GetArraySize(tracks);
+  cJSON_AddNumberToObject(out, "total", total);
+  cJSON *items = cJSON_CreateArray();
+  int matched = 0;
+  cJSON *t = NULL;
+  cJSON_ArrayForEach(t, tracks) {
+    const char *title = json_str(t, "name", "");
+    if (!*title) continue;
+    cJSON *ars = cJSON_GetObjectItemCaseSensitive(t, "ar");
+    char artist[512] = "";
+    cJSON *a = NULL;
+    cJSON_ArrayForEach(a, ars) {
+      const char *an = json_str(a, "name", "");
+      if (*an) {
+        if (*artist) strncat(artist, "/", sizeof(artist) - strlen(artist) - 1);
+        strncat(artist, an, sizeof(artist) - strlen(artist) - 1);
+      }
+    }
+    cJSON *al = cJSON_GetObjectItemCaseSensitive(t, "al");
+    const char *album = al ? json_str(al, "name", "") : "";
+    int dur = (int)(json_num(t, "dt", 0) / 1000);
+    const char *how = "";
+    cJSON *local = local_track_match(title, artist, &how);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "title", title);
+    cJSON_AddStringToObject(o, "artist", artist);
+    cJSON_AddStringToObject(o, "album", album);
+    json_set_int(o, "duration", dur);
+    json_set_bool(o, "matched", local ? 1 : 0);
+    if (local) {
+      cJSON_AddStringToObject(o, "trackId", json_str(local, "id", ""));
+      cJSON_AddStringToObject(o, "matchHow", how);
+      matched++;
+      cJSON_Delete(local);
+    }
+    cJSON_AddItemToArray(items, o);
+  }
+  cJSON_Delete(j);
+  cJSON_AddItemToObject(out, "items", items);
+  cJSON_AddNumberToObject(out, "matched", matched);
+  cJSON_AddNumberToObject(out, "missing", total - matched);
+  json_set_bool(out, "partial", total >= 1000);
   return out;
 }
 
@@ -1189,6 +1919,441 @@ static cJSON *daily_config(void) {
   if (!cJSON_GetObjectItemCaseSensitive(c, "lastRun")) cJSON_AddStringToObject(c, "lastRun", "");
   if (!cJSON_GetObjectItemCaseSensitive(c, "batch")) cJSON_AddItemToObject(c, "batch", cJSON_CreateNull());
   return c;
+}
+
+/* ============================================================
+ *  网易云「每日推荐」歌单
+ * ------------------------------------------------------------
+ *  POST https://music.163.com/api/v3/discovery/recommend/songs
+ *  → data.dailySongs[]（30 首），每首：
+ *      name / ar[].name / al.name / al.picUrl / dt(毫秒)
+ *  🔴 不带 Cookie 也能拿到 30 首（拿到的是「游客口味」的推荐）；带上登录
+ *     Cookie 就是账号自己的每日推荐。所以 cookie 有就带、没有也照跑，
+ *     但要把「是不是登录态」如实告诉界面，别让人以为是自己账号的推荐。
+ *  🔴 这个接口只给「歌单」，不给可下载直链（版权），真正下载还是走音源站。
+ * ============================================================ */
+static cJSON *netease_daily_songs(int *out_logged, char **err) {
+  char *ck = login_cookie("netease");
+  int logged = ck && *ck;
+  size_t hcap = (ck ? strlen(ck) : 0) + 200;
+  char *headers = (char *)xmalloc(hcap);
+  if (logged) {
+    snprintf(headers, hcap,
+        "Cookie: %s\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+        "Accept: application/json\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n", ck);
+  } else {
+    snprintf(headers, hcap,
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Accept: application/json\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n");
+  }
+  free(ck);
+  int status = 0;
+  /* body 必须非空并显式给长度 —— 空 body 直接传 NULL 会被站点当 GET 语义处理 */
+  const char *q = "csrf_token=";
+  char *body = g_host->http_request("POST",
+      "https://music.163.com/api/v3/discovery/recommend/songs",
+      headers, q, strlen(q), 15000, &status, NULL);
+  free(headers);
+  if (out_logged) *out_logged = logged;
+  if (!body) { if (err) *err = xstrdup("连不上网易云（网络不通）"); return NULL; }
+  if (status != 200) {
+    if (err) { char b[80]; snprintf(b, sizeof(b), "网易云返回 HTTP %d", status); *err = xstrdup(b); }
+    g_host->dealloc(body);
+    return NULL;
+  }
+  cJSON *j = cJSON_Parse(body);
+  g_host->dealloc(body);
+  if (!cJSON_IsObject(j)) {
+    if (j) cJSON_Delete(j);
+    if (err) *err = xstrdup("网易云返回的不是 JSON");
+    return NULL;
+  }
+  cJSON *code = cJSON_GetObjectItemCaseSensitive(j, "code");
+  cJSON *data = cJSON_GetObjectItemCaseSensitive(j, "data");
+  cJSON *songs = data ? cJSON_GetObjectItemCaseSensitive(data, "dailySongs") : NULL;
+  if (!cJSON_IsNumber(code) || code->valueint != 200 || !cJSON_IsArray(songs)) {
+    if (err) {
+      char b[96];
+      snprintf(b, sizeof(b), "网易云没给每日推荐（code=%d）", cJSON_IsNumber(code) ? code->valueint : -1);
+      *err = xstrdup(b);
+    }
+    cJSON_Delete(j);
+    return NULL;
+  }
+  cJSON *out = cJSON_Duplicate(songs, 1);
+  cJSON_Delete(j);
+  return out;
+}
+/* 把网易云的歌对象转成「曲库口径」：title / artist / album / cover / duration(秒) */
+static cJSON *netease_song_brief(const cJSON *s) {
+  cJSON *o = cJSON_CreateObject();
+  cJSON_AddStringToObject(o, "title", json_txt(s, "name", ""));
+  cJSON *ar = cJSON_GetObjectItemCaseSensitive(s, "ar");
+  cJSON *a0 = cJSON_IsArray(ar) ? cJSON_GetArrayItem(ar, 0) : NULL;
+  cJSON_AddStringToObject(o, "artist", cJSON_IsObject(a0) ? json_txt(a0, "name", "") : "");
+  cJSON *al = cJSON_GetObjectItemCaseSensitive(s, "al");
+  cJSON_AddStringToObject(o, "album", cJSON_IsObject(al) ? json_txt(al, "name", "") : "");
+  cJSON_AddStringToObject(o, "cover", cJSON_IsObject(al) ? json_txt(al, "picUrl", "") : "");
+  cJSON_AddNumberToObject(o, "duration", json_num(s, "dt", 0) / 1000.0);
+  char b[32]; snprintf(b, sizeof(b), "%.0f", json_num(s, "id", 0));
+  cJSON_AddStringToObject(o, "neteaseId", b);
+  return o;
+}
+
+static cJSON *M_daily_pull(char **out_error) {
+  cJSON *cfg = daily_config();
+  const char *dir = json_str(cfg, "dir", "");
+  const char *quality = json_str(cfg, "quality", "highest");
+  int limit = (int)json_num(cfg, "limit", 30);
+  if (limit <= 0) limit = 30;
+  if (limit > 100) limit = 100;
+  if (!*dir) { cJSON_Delete(cfg); *out_error = mod_ret_error("先在设置里选「每日音乐保存文件夹」"); return NULL; }
+  path_mkdirs(dir);
+
+  /* ① 先拉网易云「每日推荐」歌单 —— 这是这一步的主路径。
+        拉到就用它当这批清单；拉不到才退回本地队列（老行为）。 */
+  int logged = 0;
+  char *daily_err = NULL;
+  cJSON *songs = netease_daily_songs(&logged, &daily_err);
+  cJSON *want = NULL;
+  const char *batchSource = "daily";
+  if (cJSON_IsArray(songs) && cJSON_GetArraySize(songs) > 0) {
+    /* 转成统一口径，后面下载逻辑只认 title/artist */
+    want = cJSON_CreateArray();
+    cJSON *s = NULL;
+    cJSON_ArrayForEach(s, songs) cJSON_AddItemToArray(want, netease_song_brief(s));
+  } else {
+    batchSource = "playlist";
+    free(daily_err); daily_err = NULL;
+    if (songs) { cJSON_Delete(songs); songs = NULL; }
+    cJSON *q = cJSON_GetObjectItemCaseSensitive(cfg, "want");
+    if (!cJSON_IsArray(q)) q = cJSON_GetObjectItemCaseSensitive(cfg, "queue");
+    if (cJSON_IsArray(q) && cJSON_GetArraySize(q) > 0) want = cJSON_Duplicate(q, 1);
+  }
+  if (!want || !cJSON_GetArraySize(want)) {
+    cJSON_Delete(cfg);
+    *out_error = mod_ret_error("网易云每日推荐没拿到，本地也没有可用的歌单队列（可在「导入 / 外部歌单」里选一个歌单兜底）");
+    return NULL;
+  }
+
+  cJSON *items = cJSON_CreateArray();
+  int total = cJSON_GetArraySize(want);
+  int done = 0;
+  for (int i = 0; i < total && i < limit; i++) {
+    cJSON *w = cJSON_GetArrayItem(want, i);
+    const char *title = cJSON_IsString(w) ? w->valuestring : json_str(w, "title", "");
+    const char *artist = cJSON_IsString(w) ? "" : json_str(w, "artist", "");
+    if (!*title) continue;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "title", title);
+    cJSON_AddStringToObject(o, "artist", artist);
+    /* 进度推给界面（前端 onDailyProgress 只认 phase=start/index/total/title） */
+    cJSON *pg = cJSON_CreateObject();
+    cJSON_AddStringToObject(pg, "phase", "start");
+    cJSON_AddNumberToObject(pg, "index", i);
+    cJSON_AddNumberToObject(pg, "total", total);
+    cJSON_AddStringToObject(pg, "title", title);
+    char *pj = cJSON_PrintUnformatted(pg);
+    cJSON_Delete(pg);
+    if (pj) { g_host->emit("music:dailyProgress", pj); free(pj); }
+
+    if (library_has(title, artist)) {
+      json_set_bool(o, "ok", 1);
+      cJSON_AddStringToObject(o, "note", "曲库里已经有这首，跳过下载");
+    } else {
+      char *err = NULL;
+      char kw[512];
+      if (*artist) snprintf(kw, sizeof(kw), "%s %s", title, artist);
+      else snprintf(kw, sizeof(kw), "%s", title);
+      cJSON *song = NULL;
+      char *u = NULL;
+      int got = hicn_search(kw, "kuwo", &song, &err);
+      if (!got && *artist) { free(err); err = NULL; got = hicn_search(title, "kuwo", &song, &err); }
+      if (got) u = hicn_get_url(song, quality, title, &err);
+      if (!u && song) { cJSON_Delete(song); song = NULL; }
+      if (!u) {
+        json_set_bool(o, "ok", 0);
+        cJSON_AddStringToObject(o, "error", err ? err : "下载失败");
+        free(err);
+      } else {
+        cJSON *mi = hicn_pick_minfo(song, quality);
+        char fn[MAX_PATH];
+        if (*artist) snprintf(fn, sizeof(fn), "%s - %s.%s", artist, title, mi ? json_txt(mi, "format", "mp3") : "mp3");
+        else snprintf(fn, sizeof(fn), "%s.%s", title, mi ? json_txt(mi, "format", "mp3") : "mp3");
+        sanitize_filename(fn); /* 标题可能带 / 等非法字符：不清洗的话 lrc 路径会拼出目录 */
+        /* 直接走 hicn_download_ex：它会自己搜/取直链/落盘，并把**真实路径**
+           （可能带 " (2)" 防重名后缀）回填，界面拿到的 file 才对得上 */
+        char *real = NULL;
+        int ok = download_one_ex(u, fn, dir, &real);
+        if (ok) {
+          json_set_bool(o, "ok", 1);
+          cJSON_AddStringToObject(o, "file", real ? real : fn);
+          cJSON_AddStringToObject(o, "level", mi ? json_txt(mi, "level", "") : "");
+          cJSON_AddStringToObject(o, "format", mi ? json_txt(mi, "format", "") : "");
+          cJSON_AddStringToObject(o, "cover", json_txt(song, "pic_url", ""));
+          char *lrc = hicn_get_lyric(song);
+          if (lrc && *lrc) {
+            /* 🔴 歌词必须叫「同名去掉音频扩展名」：X.flac → X.lrc。
+               写成 X.flac.lrc 的话 match_lrc 按同目录同名找 X.lrc 就找不到，
+               界面上就是「下到了歌词但认不出来」。重名后缀也要跟着音频走。
+               🔴 名字要从**已落盘的真实路径**取（可能有 " (2)"），但 real 下面要
+               free —— 先拷进 base 再 free，别在 free 之后用指针。 */
+            char base[MAX_PATH];
+            snprintf(base, sizeof(base), "%s", real ? path_basename(real) : fn);
+            char *bdot = strrchr(base, '.');
+            if (bdot) *bdot = 0;
+            char lp[MAX_PATH];
+            snprintf(lp, sizeof(lp), "%s.lrc", base);
+            char *ldest = path_join(dir, lp);
+            if (file_write_all(ldest, (const unsigned char *)lrc, strlen(lrc))) {
+              json_set_bool(o, "lrc", 1);
+              cJSON_DeleteItemFromObjectCaseSensitive(o, "lrcPath");
+              cJSON_AddStringToObject(o, "lrcPath", ldest); /* 后面「删除/移动」要连歌词一起处理 */
+            }
+            free(ldest);
+          }
+          free(lrc);
+          free(real);
+          done++;
+        } else {
+          json_set_bool(o, "ok", 0);
+          cJSON_AddStringToObject(o, "error", "直链下载失败（链接可能已过期或被 CDN 拒绝）");
+        }
+        free(u);
+        if (song) cJSON_Delete(song);
+      }
+    }
+    cJSON_AddItemToArray(items, o);
+  }
+
+  /* 写回 batch，界面 dailyStatus 就是从这里的 batch 读的 */
+  time_t t = time(NULL);
+  struct tm lt;
+  localtime_s(&lt, &t);
+  char date[16];
+  snprintf(date, sizeof(date), "%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+  cJSON *batch = cJSON_CreateObject();
+  cJSON_AddStringToObject(batch, "date", date);
+  cJSON_AddStringToObject(batch, "platform", "netease");
+  cJSON_AddStringToObject(batch, "source", batchSource);
+  if (!strcmp(batchSource, "daily")) {
+    /* logged=false 时界面要能一眼看出「这是游客口味，不是你账号的推荐」 */
+    json_set_bool(batch, "logged", logged);
+    cJSON_AddStringToObject(batch, "playlist", "");
+  } else {
+    cJSON_AddStringToObject(batch, "playlist", json_str(cfg, "playlistName", "我的歌单"));
+  }
+  cJSON_AddItemToObject(batch, "items", items);
+  cJSON_DeleteItemFromObjectCaseSensitive(cfg, "batch");
+  cJSON_AddItemToObject(cfg, "batch", cJSON_Duplicate(batch, 1));
+  cJSON_DeleteItemFromObjectCaseSensitive(cfg, "lastRun");
+  cJSON_AddStringToObject(cfg, "lastRun", date);
+  set_defaults("daily", cfg);
+  cJSON_Delete(cfg);
+
+  cJSON *res = cJSON_CreateObject();
+  cJSON_AddNumberToObject(res, "total", cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(batch, "items")));
+  cJSON_AddNumberToObject(res, "downloaded", done);
+  cJSON_AddItemToObject(res, "batch", batch);
+  ms_emit("daily");
+  return res;
+}
+
+/* ============================================================
+ *  每日推荐的批量操作：删除 / 保留 / 移到音乐库
+ * ------------------------------------------------------------
+ *  🔴 这三个通道以前是空壳（只 return {count:0}，什么都不做），
+ *     界面上却照样弹「已删除 N 个文件」—— 用户去文件夹一看文件还在。
+ *     现在真删 / 真移，返回值也换成界面真正读的字段名（deleted / moved / kept）。
+ *  🔴 歌词要连坐：只删音频会留下孤儿 .lrc，只移音频过去也配不到词。
+ * ============================================================ */
+static int files_has(cJSON *files, const char *p) {
+  if (!p || !*p || !cJSON_IsArray(files)) return 0;
+  cJSON *x = NULL;
+  cJSON_ArrayForEach(x, files) if (cJSON_IsString(x) && !strcmp(x->valuestring, p)) return 1;
+  return 0;
+}
+/* 目标目录里已有同名文件时，退回 " (2)" 这种防重名名 */
+static char *uniq_dest(const char *dir, const char *name) {
+  char *p = path_join(dir, name);
+  if (!path_exists(p)) return p;
+  char base[MAX_PATH];
+  snprintf(base, sizeof(base), "%s", name);
+  char *dot = strrchr(base, '.');
+  for (int i = 2; i < 100; i++) {
+    char cand[MAX_PATH];
+    if (dot) {
+      *dot = 0;
+      snprintf(cand, sizeof(cand), "%s (%d)%s", base, i, dot + 1);
+    } else {
+      snprintf(cand, sizeof(cand), "%s (%d)", base, i);
+    }
+    free(p);
+    p = path_join(dir, cand);
+    if (!path_exists(p)) return p;
+  }
+  return p;
+}
+/* 跨盘也能用：MOVEFILE_COPY_ALLOWED 会让系统「复制 + 删源」 */
+static int move_any(const char *src, const char *dst) {
+  wchar_t *ws = u8_to_w(src), *wd = u8_to_w(dst);
+  BOOL ok = MoveFileExW(ws, wd, MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH);
+  free(ws); free(wd);
+  return ok ? 1 : 0;
+}
+/* 找到某首歌该连坐删除/搬走的歌词路径（新命名 + 旧命名都覆盖） */
+static char *sibling_lrc(const cJSON *it) {
+  const char *lp = json_str(it, "lrcPath", "");
+  if (*lp && path_exists(lp)) return xstrdup(lp);
+  const char *f = json_str(it, "file", "");
+  if (!*f) return NULL;
+  char *dir = path_dirname(f);
+  char stem[MAX_PATH];
+  snprintf(stem, sizeof(stem), "%s", path_basename(f));
+  char *dot = strrchr(stem, '.');
+  if (dot) *dot = 0;
+  char nm[MAX_PATH];
+  snprintf(nm, sizeof(nm), "%s.lrc", stem);           /* X.lrc */
+  char *a = path_join(dir, nm);
+  if (path_exists(a)) { free(dir); return a; }
+  free(a);
+  snprintf(nm, sizeof(nm), "%s.lrc", path_basename(f)); /* 旧：X.flac.lrc */
+  a = path_join(dir, nm);
+  if (path_exists(a)) { free(dir); return a; }
+  free(a); free(dir);
+  return NULL;
+}
+static cJSON *daily_clean(cJSON *files) {
+  cJSON *cfg = daily_config();
+  cJSON *batch = cJSON_GetObjectItemCaseSensitive(cfg, "batch");
+  cJSON *items = cJSON_IsObject(batch) ? cJSON_GetObjectItemCaseSensitive(batch, "items") : NULL;
+  int deleted = 0, failed = 0;
+  cJSON *it = NULL;
+  cJSON_ArrayForEach(it, items) {
+    const char *f = json_str(it, "file", "");
+    if (!*f || !files_has(files, f)) continue;
+    char fcopy[MAX_PATH];
+    snprintf(fcopy, sizeof(fcopy), "%s", f);
+    char *lr = sibling_lrc(it);
+    if (path_exists(fcopy)) {
+      if (file_delete(fcopy)) deleted++;
+      else failed++;
+    }
+    if (lr && path_exists(lr)) file_delete(lr);
+    free(lr);
+    /* 同 Electron 版口径：条目留在列表里但清空路径，界面上显示成「已删」 */
+    cJSON_DeleteItemFromObjectCaseSensitive(it, "file");
+    cJSON_AddStringToObject(it, "file", "");
+    cJSON_DeleteItemFromObjectCaseSensitive(it, "lrcPath");
+    json_set_bool(it, "lrc", 0);
+    json_set_bool(it, "ok", 0);
+    cJSON_DeleteItemFromObjectCaseSensitive(it, "error");
+    json_set_bool(it, "deleted", 1); /* 界面据此显示「已删除」，而不是「失败」 */
+  }
+  set_defaults("daily", cfg);
+  cJSON_Delete(cfg);
+  cJSON *res = cJSON_CreateObject();
+  cJSON_AddNumberToObject(res, "deleted", deleted);
+  cJSON_AddNumberToObject(res, "failed", failed);
+  return res;
+}
+static cJSON *daily_keep(cJSON *files) {
+  cJSON *cfg = daily_config();
+  cJSON *batch = cJSON_GetObjectItemCaseSensitive(cfg, "batch");
+  cJSON *items = cJSON_IsObject(batch) ? cJSON_GetObjectItemCaseSensitive(batch, "items") : NULL;
+  int kept = 0;
+  cJSON *it = NULL;
+  cJSON_ArrayForEach(it, items) {
+    const char *f = json_str(it, "file", "");
+    if (!*f || !files_has(files, f)) continue;
+    json_set_bool(it, "kept", 1);
+    kept++;
+  }
+  set_defaults("daily", cfg);
+  cJSON_Delete(cfg);
+  cJSON *res = cJSON_CreateObject();
+  cJSON_AddNumberToObject(res, "kept", kept);
+  return res;
+}
+static cJSON *daily_move(cJSON *files) {
+  cJSON *root = ms_get_root();
+  cJSON *roots = cJSON_GetObjectItemCaseSensitive(root, "roots");
+  cJSON *r0 = cJSON_IsArray(roots) ? cJSON_GetArrayItem(roots, 0) : NULL;
+  const char *target = cJSON_IsString(r0) ? r0->valuestring : "";
+  if (!*target) { cJSON_Delete(root); return NULL; } /* 调用处报错 */
+  path_mkdirs(target);
+  cJSON *cfg = daily_config();
+  cJSON *batch = cJSON_GetObjectItemCaseSensitive(cfg, "batch");
+  cJSON *items = cJSON_IsObject(batch) ? cJSON_GetObjectItemCaseSensitive(batch, "items") : NULL;
+  cJSON *tracks = cJSON_GetObjectItemCaseSensitive(root, "tracks");
+  int moved = 0;
+  cJSON *it = NULL;
+  cJSON_ArrayForEach(it, items) {
+    const char *f = json_str(it, "file", "");
+    if (!*f || !files_has(files, f)) continue;
+    if (json_bool(it, "moved", 0)) continue;
+    char src[MAX_PATH];
+    snprintf(src, sizeof(src), "%s", f);
+    if (!path_exists(src)) {
+      cJSON_DeleteItemFromObjectCaseSensitive(it, "error");
+      cJSON_AddStringToObject(it, "error", "文件不在了");
+      continue;
+    }
+    char *lr = sibling_lrc(it);
+    char *dest = uniq_dest(target, path_basename(src));
+    if (!move_any(src, dest)) {
+      cJSON_DeleteItemFromObjectCaseSensitive(it, "error");
+      cJSON_AddStringToObject(it, "error", "移动失败（文件可能正被播放器占用）");
+      free(dest); free(lr);
+      continue;
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(it, "file");
+    cJSON_AddStringToObject(it, "file", dest);
+    json_set_bool(it, "moved", 1);
+    /* 歌词跟着走，并改名叫「同名 .lrc」，库里才配得上词 */
+    if (lr) {
+      char lbase[MAX_PATH];
+      snprintf(lbase, sizeof(lbase), "%s", path_basename(dest));
+      char *ld = strrchr(lbase, '.');
+      if (ld) *ld = 0;
+      char lnm[MAX_PATH];
+      snprintf(lnm, sizeof(lnm), "%s.lrc", lbase);
+      char *ldest = uniq_dest(target, lnm);
+      if (move_any(lr, ldest)) {
+        cJSON_DeleteItemFromObjectCaseSensitive(it, "lrcPath");
+        cJSON_AddStringToObject(it, "lrcPath", ldest);
+        json_set_bool(it, "lrc", 1);
+        free(ldest);
+      }
+      free(lr);
+    }
+    /* 立刻入库，别让用户还得自己点一次「重新扫描」。
+       🔴 下载那一步就已经入过库了，旧条目指向的是每日文件夹里的老路径，
+          搬家后必须删掉，否则库里会留一条点不开的灰记录。 */
+    for (int i = cJSON_GetArraySize(tracks) - 1; i >= 0; i--) {
+      cJSON *e = cJSON_GetArrayItem(tracks, i);
+      if (e && !strcmp(json_str(e, "path", ""), src)) cJSON_DeleteItemFromArray(tracks, i);
+    }
+    int exists = 0;
+    cJSON *t = NULL;
+    cJSON_ArrayForEach(t, tracks) if (!strcmp(json_str(t, "path", ""), dest)) { exists = 1; break; }
+    if (!exists) {
+      TrackMeta m; sniff_meta(dest, &m);
+      char *lrc2 = match_lrc(dest, m.title, m.artist);
+      cJSON *o = track_json(dest, &m, lrc2 ? lrc2 : "");
+      cJSON_AddItemToArray(tracks, o);
+      free(lrc2);
+    }
+    free(dest);
+    moved++;
+  }
+  set_defaults("daily", cfg);
+  cJSON_Delete(cfg);
+  ms_save(root);
+  cJSON_Delete(root);
+  cJSON *res = cJSON_CreateObject();
+  cJSON_AddNumberToObject(res, "moved", moved);
+  return res;
 }
 
 /* ---------------- 分发 ---------------- */
@@ -1598,10 +2763,38 @@ static int music_invoke(const char *channel, const char *args_json, char **out_j
     cJSON_AddItemToObject(res, "batch", batch ? cJSON_Duplicate(batch, 1) : cJSON_CreateNull());
     cJSON_Delete(c);
   } else if (!strcmp(channel, "music:dailyPull")) {
-    rc = -1; *out_error = mod_ret_error("C 版还没有接入「每日推荐」的在线下载（需要平台登录 + 下载源）");
-  } else if (!strcmp(channel, "music:dailyMove") || !strcmp(channel, "music:dailyKeep") || !strcmp(channel, "music:dailyClean")) {
+    res = M_daily_pull(out_error);
+    if (!res) rc = -1;
+  } else if (!strcmp(channel, "music:downloadOne")) {
+    /* 单曲下载（歌名 + 歌手 → 音源站 → 落盘入库）。
+       参数：[{title, artist}], dir(可空), platform(默认 kuwo), quality(默认 highest) */
+    cJSON *it = mod_arg_at(args, 0);
+    if (cJSON_IsArray(it)) it = cJSON_GetArrayItem(it, 0);
+    const char *title = json_str(it, "title", "");
+    const char *art = json_str(it, "artist", "");
+    if (!*title) { rc = -1; *out_error = mod_ret_error("缺少歌名"); goto done; }
+    const char *d = mod_arg_str(args, 1, "");
+    char *own = NULL;
+    if (!*d) { own = download_dir(); d = own; }
+    path_mkdirs(d);
+    char *err = NULL;
+    int ok = hicn_download(title, art, d, mod_arg_str(args, 2, "kuwo"), mod_arg_str(args, 3, "highest"), &err);
+    free(own);
     res = cJSON_CreateObject();
-    cJSON_AddNumberToObject(res, "count", 0);
+    json_set_bool(res, "ok", ok);
+    cJSON_AddStringToObject(res, "dir", d);
+    if (!ok && err) cJSON_AddStringToObject(res, "error", err);
+    free(err);
+  } else if (!strcmp(channel, "music:dailyMove") || !strcmp(channel, "music:dailyKeep") || !strcmp(channel, "music:dailyClean")) {
+    cJSON *files = mod_arg_at(args, 0);
+    if (!cJSON_IsArray(files)) { rc = -1; *out_error = mod_ret_error("要传文件路径数组"); goto done; }
+    if (!strcmp(channel, "music:dailyClean")) res = daily_clean(files);
+    else if (!strcmp(channel, "music:dailyKeep")) res = daily_keep(files);
+    else {
+      res = daily_move(files);
+      if (!res) { rc = -1; *out_error = mod_ret_error("还没设置音乐库目录：先去「音乐 → 库目录」加一个文件夹"); goto done; }
+    }
+    ms_emit("daily");
   } else if (!strcmp(channel, "music:sourceConfig")) {
     cJSON *c = get_defaults("source");
     if (!cJSON_GetObjectItemCaseSensitive(c, "urls")) cJSON_AddItemToObject(c, "urls", cJSON_CreateArray());
@@ -1646,14 +2839,319 @@ static int music_invoke(const char *channel, const char *args_json, char **out_j
     ms_save(root);
     cJSON_Delete(root);
     res = cJSON_CreateBool(1);
-  } else if (!strcmp(channel, "music:onlinePlaylist") || !strcmp(channel, "music:myPlaylists") ||
-             !strcmp(channel, "music:importOnlinePlaylist") || !strcmp(channel, "music:resyncOnlinePlaylist")) {
-    rc = -1; *out_error = mod_ret_error("C 版还没有接入在线歌单（需要平台登录）");
-  } else if (!strcmp(channel, "music:testSource") || !strcmp(channel, "music:testCrawlSites") ||
-             !strcmp(channel, "music:crawl") || !strcmp(channel, "music:crawlSites") ||
-             !strcmp(channel, "music:browseServer") || !strcmp(channel, "music:downloadAudio") ||
-             !strcmp(channel, "music:fillMissing")) {
-    rc = -1; *out_error = mod_ret_error("C 版还没有接入在线下载 / 抓取（后端网络接口保留在文档里）");
+  } else if (!strcmp(channel, "music:onlinePlaylist")) {
+    const char *link = mod_arg_str(args, 0, "");
+    cJSON *pv = online_playlist_preview(link);
+    if (!pv) { rc = -1; *out_error = mod_ret_error("解析失败：目前支持网易云公开歌单链接（music.163.com/playlist?id=…）"); goto done; }
+    res = pv;
+  } else if (!strcmp(channel, "music:importOnlinePlaylist")) {
+    const char *link = mod_arg_str(args, 0, "");
+    cJSON *opts = mod_arg_obj(args, 1);
+    cJSON *pv = opts ? cJSON_GetObjectItemCaseSensitive(opts, "preview") : NULL;
+    cJSON *owned = NULL;
+    if (!cJSON_IsObject(pv)) { owned = online_playlist_preview(link); pv = owned; }
+    if (!cJSON_IsObject(pv)) { cJSON_Delete(owned); rc = -1; *out_error = mod_ret_error("解析失败：只支持网易云公开歌单"); goto done; }
+    const char *nm = opts ? json_str(opts, "name", "") : "";
+    if (!*nm) nm = json_str(pv, "name", "在线歌单");
+    cJSON *tracks = cJSON_CreateArray();
+    int matched = 0, missing = 0;
+    cJSON *items = cJSON_GetObjectItemCaseSensitive(pv, "items");
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, items) {
+      const char *tid = json_str(it, "trackId", "");
+      if (*tid) { cJSON_AddItemToArray(tracks, cJSON_CreateString(tid)); matched++; }
+      else missing++;
+    }
+    cJSON *popts = cJSON_CreateObject();
+    cJSON_AddItemToObject(popts, "tracks", tracks);
+    cJSON *pl = M_add_playlist(nm, popts);
+    cJSON_Delete(popts);
+    const char *pid = pl ? json_str(pl, "id", "") : "";
+    if (*pid) {
+      cJSON *root = ms_get_root();
+      cJSON *pls = cJSON_GetObjectItemCaseSensitive(root, "playlists");
+      cJSON *real = pl_find(pls, pid);
+      if (real) {
+        json_set_str(real, "source", link);
+        json_set_str(real, "platform", "netease");
+        json_set_str(real, "cover", json_str(pv, "cover", ""));
+        m_set(real, "onlineItems", cJSON_Duplicate(items, 1));
+        ms_save(root);
+      }
+      cJSON_Delete(root);
+    }
+    res = cJSON_CreateObject();
+    cJSON *plout = cJSON_CreateObject();
+    cJSON_AddStringToObject(plout, "id", pid);
+    cJSON_AddStringToObject(plout, "name", pl ? json_str(pl, "name", nm) : nm);
+    cJSON_AddItemToObject(res, "playlist", plout);
+    cJSON_AddNumberToObject(res, "matched", matched);
+    cJSON_AddNumberToObject(res, "missing", missing);
+    cJSON_Delete(pl);
+    cJSON_Delete(owned);
+  } else if (!strcmp(channel, "music:resyncOnlinePlaylist")) {
+    const char *pid = mod_arg_str(args, 0, "");
+    cJSON *root = ms_get_root();
+    cJSON *pls = cJSON_GetObjectItemCaseSensitive(root, "playlists");
+    cJSON *pl = pl_find(pls, pid);
+    const char *link = pl ? json_str(pl, "source", "") : "";
+    cJSON_Delete(root);
+    if (!*link) { rc = -1; *out_error = mod_ret_error("这个歌单没有在线来源"); goto done; }
+    cJSON *pv = online_playlist_preview(link);
+    if (!pv) { rc = -1; *out_error = mod_ret_error("重新解析在线歌单失败"); goto done; }
+    cJSON *tracks = cJSON_CreateArray();
+    int matched = 0, missing = 0;
+    cJSON *items = cJSON_GetObjectItemCaseSensitive(pv, "items");
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, items) {
+      const char *tid = json_str(it, "trackId", "");
+      if (*tid) { cJSON_AddItemToArray(tracks, cJSON_CreateString(tid)); matched++; }
+      else missing++;
+    }
+    root = ms_get_root();
+    pls = cJSON_GetObjectItemCaseSensitive(root, "playlists");
+    pl = pl_find(pls, pid);
+    if (pl) {
+      m_set(pl, "tracks", tracks);
+      m_set(pl, "onlineItems", cJSON_Duplicate(items, 1));
+      json_set_int(pl, "updatedAt", now_ms());
+      ms_save(root);
+    } else cJSON_Delete(tracks);
+    cJSON_Delete(root);
+    cJSON_Delete(pv);
+    res = cJSON_CreateObject();
+    cJSON_AddNumberToObject(res, "matched", matched);
+    cJSON_AddNumberToObject(res, "missing", missing);
+  } else if (!strcmp(channel, "music:myPlaylists")) {
+    const char *platform = mod_arg_str(args, 0, "netease");
+    if (strcmp(platform, "netease")) { rc = -1; *out_error = mod_ret_error("目前只接入了网易云「我的歌单」"); goto done; }
+    cJSON *root = ms_get_root();
+    cJSON *logins = cJSON_GetObjectItemCaseSensitive(root, "logins");
+    cJSON *lg = cJSON_GetObjectItemCaseSensitive(logins, "netease");
+    char *cookie = *json_str(lg, "cookie", "") ? xstrdup(json_str(lg, "cookie", "")) : NULL;
+    const char *uid = json_str(lg, "uid", "");
+    char uids[32]; snprintf(uids, sizeof(uids), "%s", uid);
+    cJSON_Delete(root);
+    if (!cookie) { rc = -1; *out_error = mod_ret_error("还没有登录网易云（先在浏览器模块登录，再回来点一次）"); goto done; }
+    if (!*uids) { free(cookie); rc = -1; *out_error = mod_ret_error("登录信息里没有账号 UID，请重新登录一次"); goto done; }
+    char url[512];
+    snprintf(url, sizeof(url), "https://music.163.com/api/user/playlist?uid=%s&limit=1000&offset=0", uids);
+    size_t hcap = strlen(cookie) + 160;
+    char *headers = (char *)xmalloc(hcap);
+    snprintf(headers, hcap, "Cookie: %s\r\nAccept: application/json\r\nReferer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n", cookie);
+    int status = 0;
+    char *body = g_host->http_request("GET", url, headers, NULL, 0, 8000, &status, NULL);
+    free(headers); free(cookie);
+    if (!body || status != 200) { if (body) g_host->dealloc(body); rc = -1; *out_error = mod_ret_error("读取网易云歌单失败"); goto done; }
+    cJSON *j = cJSON_Parse(body);
+    g_host->dealloc(body);
+    cJSON *pls = j ? cJSON_GetObjectItemCaseSensitive(j, "playlist") : NULL;
+    cJSON *list = cJSON_CreateArray();
+    cJSON *p = NULL;
+    cJSON_ArrayForEach(p, pls) {
+      cJSON *o = cJSON_CreateObject();
+      cJSON_AddStringToObject(o, "id", "");
+      char b[32]; snprintf(b, sizeof(b), "%.0f", json_num(p, "id", 0));
+      cJSON_DeleteItemFromObjectCaseSensitive(o, "id");
+      cJSON_AddStringToObject(o, "id", b);
+      cJSON_AddStringToObject(o, "name", json_str(p, "name", "歌单"));
+      cJSON_AddStringToObject(o, "cover", json_str(p, "coverImgUrl", ""));
+      cJSON_AddNumberToObject(o, "trackCount", json_num(p, "trackCount", 0));
+      cJSON_AddStringToObject(o, "platform", "netease");
+      cJSON_AddItemToArray(list, o);
+    }
+    cJSON_Delete(j);
+    res = cJSON_CreateObject();
+    cJSON_AddItemToObject(res, "list", list);
+  } else if (!strcmp(channel, "music:testCrawlSites")) {
+    cJSON *urls = mod_arg_at(args, 0);
+    cJSON *details = cJSON_CreateArray();
+    int n = cJSON_IsArray(urls) ? cJSON_GetArraySize(urls) : 0;
+    for (int i = 0; i < n; i++) {
+      cJSON *u = cJSON_GetArrayItem(urls, i);
+      if (!cJSON_IsString(u)) continue;
+      cJSON *audio = cJSON_CreateArray(), *netdisk = cJSON_CreateArray();
+      char *err = NULL;
+      int reached = crawl_one(u->valuestring, audio, netdisk, &err);
+      cJSON *d = cJSON_CreateObject();
+      cJSON_AddStringToObject(d, "url", u->valuestring);
+      json_set_bool(d, "reached", reached);
+      cJSON_AddNumberToObject(d, "audio", cJSON_GetArraySize(audio));
+      cJSON_AddNumberToObject(d, "netdisk", cJSON_GetArraySize(netdisk));
+      json_set_bool(d, "ok", reached && cJSON_GetArraySize(audio) > 0);
+      if (err) cJSON_AddStringToObject(d, "error", err);
+      free(err);
+      cJSON_AddItemToArray(details, d);
+      cJSON_Delete(audio); cJSON_Delete(netdisk);
+    }
+    res = cJSON_CreateObject();
+    cJSON_AddItemToObject(res, "details", details);
+  } else if (!strcmp(channel, "music:crawl") || !strcmp(channel, "music:crawlSites")) {
+    cJSON *urls = mod_arg_at(args, 0);
+    if (cJSON_IsString(urls)) {
+      cJSON *arr = cJSON_CreateArray();
+      cJSON_AddItemToArray(arr, cJSON_CreateString(urls->valuestring));
+      urls = arr;
+    }
+    cJSON *allAudio = cJSON_CreateArray(), *allNetdisk = cJSON_CreateArray();
+    cJSON *sources = cJSON_CreateArray();
+    int n = cJSON_IsArray(urls) ? cJSON_GetArraySize(urls) : 0;
+    for (int i = 0; i < n; i++) {
+      cJSON *u = cJSON_GetArrayItem(urls, i);
+      if (!cJSON_IsString(u)) continue;
+      cJSON *audio = cJSON_CreateArray(), *netdisk = cJSON_CreateArray();
+      char *err = NULL;
+      int reached = crawl_one(u->valuestring, audio, netdisk, &err);
+      cJSON *src = cJSON_CreateObject();
+      cJSON_AddStringToObject(src, "url", u->valuestring);
+      json_set_bool(src, "reached", reached);
+      json_set_bool(src, "ok", reached && cJSON_GetArraySize(audio) > 0);
+      cJSON_AddNumberToObject(src, "audio", cJSON_GetArraySize(audio));
+      cJSON_AddNumberToObject(src, "netdisk", cJSON_GetArraySize(netdisk));
+      if (err) cJSON_AddStringToObject(src, "error", err);
+      free(err);
+      cJSON_AddItemToArray(sources, src);
+      cJSON *a = NULL;
+      cJSON_ArrayForEach(a, audio) {
+        const char *au = json_str(a, "url", "");
+        if (!*au || audio_has(allAudio, au)) continue;
+        cJSON_AddItemToArray(allAudio, cJSON_Duplicate(a, 1));
+      }
+      cJSON_ArrayForEach(a, netdisk) {
+        const char *au = json_str(a, "url", "");
+        int dup = 0;
+        cJSON *x = NULL;
+        cJSON_ArrayForEach(x, allNetdisk) if (!strcmp(json_str(x, "url", ""), au)) { dup = 1; break; }
+        if (!dup) cJSON_AddItemToArray(allNetdisk, cJSON_Duplicate(a, 1));
+      }
+      cJSON_Delete(audio); cJSON_Delete(netdisk);
+    }
+    res = cJSON_CreateObject();
+    cJSON_AddNumberToObject(res, "total", n);
+    cJSON_AddItemToObject(res, "sources", sources);
+    cJSON_AddItemToObject(res, "audio", allAudio);
+    cJSON_AddItemToObject(res, "netdisk", allNetdisk);
+    cJSON_AddNumberToObject(res, "forwarded", 0);
+  } else if (!strcmp(channel, "music:browseServer")) {
+    cJSON *a = mod_arg_at(args, 0);
+    const char *url = cJSON_IsString(a) ? a->valuestring : (cJSON_IsObject(a) ? json_str(a, "url", "") : "");
+    if (!*url) { rc = -1; *out_error = mod_ret_error("请填写服务器 / 网盘地址"); goto done; }
+    int status = 0;
+    char *body = g_host->http_request("GET", url,
+        "Accept: application/json,text/html,application/xml;q=0.9,*/*;q=0.8\r\nUser-Agent: Mozilla/5.0\r\n",
+        NULL, 0, 15000, &status, NULL);
+    if (!body || status != 200) { if (body) g_host->dealloc(body); rc = -1; *out_error = mod_ret_error("服务器打不开（HTTP %d）", status); goto done; }
+    cJSON *items = cJSON_CreateArray();
+    const char *p = body;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == '[' || *p == '{') {
+      cJSON *j = cJSON_Parse(body);
+      cJSON *arr = cJSON_IsArray(j) ? j : (j ? cJSON_GetObjectItemCaseSensitive(j, "items") : NULL);
+      if (!arr && j) arr = cJSON_GetObjectItemCaseSensitive(j, "files");
+      if (cJSON_IsArray(arr)) {
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+          const char *u = cJSON_IsString(it) ? it->valuestring : json_txt(it, "url", "");
+          if (!*u) u = json_str(it, "href", "");
+          if (!*u) continue;
+          char *full = url_resolve(url, u);
+          if (full && url_audio_ext(full)) {
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "url", full);
+            cJSON_AddStringToObject(o, "name", cJSON_IsObject(it) ? json_str(it, "name", path_basename(full)) : path_basename(full));
+            cJSON_AddItemToArray(items, o);
+          }
+          free(full);
+        }
+      }
+      cJSON_Delete(j);
+    } else {
+      cJSON *audio = cJSON_CreateArray(), *nd = cJSON_CreateArray();
+      collect_links(url, body, audio, nd);
+      /* WebDAV 的 <d:href> 不是 href=，单独扫 */
+      const char *q = body;
+      while ((q = strstr(q, "<d:href>")) != NULL) {
+        q += 8;
+        const char *e = strstr(q, "</d:href>");
+        if (!e) break;
+        char *v = xstrndup(q, (size_t)(e - q));
+        add_audio_link(audio, nd, url, v);
+        free(v); q = e + 9;
+      }
+      cJSON *x = NULL;
+      cJSON_ArrayForEach(x, audio) cJSON_AddItemToArray(items, cJSON_Duplicate(x, 1));
+      cJSON_Delete(audio); cJSON_Delete(nd);
+    }
+    g_host->dealloc(body);
+    res = cJSON_CreateObject();
+    cJSON_AddItemToObject(res, "items", items);
+  } else if (!strcmp(channel, "music:downloadAudio")) {
+    cJSON *items = mod_arg_at(args, 0);
+    char *dir = NULL;
+    const char *argdir = mod_arg_str(args, 1, "");
+    if (*argdir) dir = xstrdup(argdir);
+    else dir = download_dir();
+    path_mkdirs(dir);
+    int n = 0;
+    int total = cJSON_IsArray(items) ? cJSON_GetArraySize(items) : 0;
+    for (int i = 0; i < total && i < 200; i++) {
+      cJSON *it = cJSON_GetArrayItem(items, i);
+      const char *u = cJSON_IsString(it) ? it->valuestring : json_txt(it, "url", "");
+      const char *nm = cJSON_IsObject(it) ? json_str(it, "name", "") : "";
+      if (!*u) continue;
+      if (download_one(u, nm, dir)) n++;
+    }
+    free(dir);
+    res = cJSON_CreateNumber(n);
+  } else if (!strcmp(channel, "music:fillMissing")) {
+    /* 没有可靠的免费直链，不假装下载；把原因返回给界面 */
+    cJSON *failed = cJSON_CreateArray();
+    cJSON *items = mod_arg_at(args, 0);
+    int n = cJSON_IsArray(items) ? cJSON_GetArraySize(items) : 0;
+    for (int i = 0; i < n; i++) {
+      cJSON *it = cJSON_GetArrayItem(items, i);
+      cJSON *o = cJSON_CreateObject();
+      cJSON_AddStringToObject(o, "title", json_str(it, "title", ""));
+      cJSON_AddStringToObject(o, "reason", "没有可用的免费下载直链（需要平台会员/下载源）");
+      cJSON_AddItemToArray(failed, o);
+    }
+    res = cJSON_CreateObject();
+    cJSON_AddItemToObject(res, "queued", cJSON_CreateArray());
+    cJSON_AddItemToObject(res, "failed", failed);
+  } else if (!strcmp(channel, "music:testSource")) {
+    const char *kw = mod_arg_str(args, 0, "");
+    cJSON *cfg = get_defaults("source");
+    cJSON *urls = cJSON_GetObjectItemCaseSensitive(cfg, "urls");
+    cJSON *details = cJSON_CreateArray();
+    cJSON *u = NULL;
+    cJSON_ArrayForEach(u, urls) {
+      if (!cJSON_IsString(u) || !u->valuestring[0]) continue;
+      char target[2048];
+      const char *raw = u->valuestring;
+      char *enc = url_encode(kw);
+      if (strstr(raw, "{kw}")) {
+        const char *p = strstr(raw, "{kw}");
+        snprintf(target, sizeof(target), "%.*s%s%s", (int)(p - raw), raw, enc ? enc : "", p + 4);
+      } else if (strstr(raw, "%s")) {
+        const char *p = strstr(raw, "%s");
+        snprintf(target, sizeof(target), "%.*s%s%s", (int)(p - raw), raw, enc ? enc : "", p + 2);
+      } else snprintf(target, sizeof(target), "%s", raw);
+      free(enc);
+      cJSON *audio = cJSON_CreateArray(), *nd = cJSON_CreateArray();
+      char *err = NULL;
+      int reached = crawl_one(target, audio, nd, &err);
+      cJSON *d = cJSON_CreateObject();
+      cJSON_AddStringToObject(d, "site", raw);
+      json_set_bool(d, "ok", reached);
+      cJSON_AddNumberToObject(d, "count", cJSON_GetArraySize(audio));
+      if (err) cJSON_AddStringToObject(d, "error", err);
+      free(err);
+      cJSON_AddItemToArray(details, d);
+      cJSON_Delete(audio); cJSON_Delete(nd);
+    }
+    cJSON_Delete(cfg);
+    res = cJSON_CreateObject();
+    cJSON_AddItemToObject(res, "details", details);
   } else if (!strcmp(channel, "music:shotStats")) {
     rc = -1; *out_error = mod_ret_error("统计海报导出还没接");
   } else {

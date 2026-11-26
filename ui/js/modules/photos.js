@@ -46,6 +46,8 @@
     mapView: 'china',   // china | world
     mapInst: null,
     picking: null,      // 自定义坐标时「在地图上取点」的回调
+    selecting: false,   // 批量标地点：选择模式
+    selected: new Set(),
     kw: '',
     _seq: 0,            // 代次守卫：异步回来先问「还是这一屏吗」
     _scanning: false,
@@ -73,6 +75,9 @@
 
     /** 离场清理：地图实例一定要 destroy（它有 ResizeObserver / rAF / 定时器） */
     detach() {
+      this.selecting = false;
+      this.selected.clear();
+      this.picking = null;
       this.closeViewer();
       if (this.mapInst) { try { this.mapInst.destroy(); } catch { /* 已经没了 */ } }
       this.mapInst = null;
@@ -138,7 +143,7 @@
       } else {
         for (const r of roots) {
           /* 显示「文件夹名 + 上级路径」而不是整条路径：整条太长，一上来就被省略号吃掉，
-             反而看不出这是哪个文件夹（`C:\Users\LIUYUH~1\AppData\L…` 就是反面教材） */
+             反而看不出这是哪个文件夹（`C:\Users\…\AppData\L…` 就是反面教材） */
           const seg = String(r).replace(/[\\/]+$/, '').split(/[\\/]/);
           const leaf = seg[seg.length - 1] || r;
           const parent = seg.slice(0, -1).join('\\');
@@ -213,6 +218,8 @@
        右侧：工具行 + 内容（图片墙 / 足迹地图）
        ============================================================ */
     renderMain() {
+      /* 重画足迹页前先销毁旧地图：它有 ResizeObserver / rAF，不能只把 DOM 删掉 */
+      if (this.mapInst) { try { this.mapInst.destroy(); } catch { /* 已经没了 */ } this.mapInst = null; }
       const main = clear(this.mainEl);
 
       /* ---- 工具行 ---- */
@@ -226,6 +233,11 @@
             class: 'ph-tab' + (this.view === 'map' ? ' on' : ''),
             onclick: () => { this.view = 'map'; this.renderMain(); }
           }, uiSpan('pin'), '足迹')),
+        el('button', {
+          class: 'btn btn-sm' + (this.selecting ? ' btn-primary' : ''),
+          title: '批量给多张照片标同一个地点',
+          onclick: () => this.toggleSelecting()
+        }, uiSpan('pin'), this.selecting ? '退出批量' : '批量标注'),
         this.view === 'wall' ? el('div', { class: 'ph-bar-right' },
           uiSpan('search'),
           el('input', {
@@ -249,11 +261,70 @@
       main.appendChild(bar);
       main.appendChild(prog);
 
-      const body = el('div', { class: 'ph-body', id: 'phBody' });
+      /* 批量选择条 */
+      const selbar = el('div', { class: 'ph-selbar', id: 'phSelBar', hidden: !this.selecting },
+        el('span', { class: 'ph-sel-n' }, el('b', { id: 'phSelCount', text: String(this.selected.size) }), ' 张已选'),
+        el('span', { class: 'ph-sel-tip', text: this.selecting ? '点照片选择；批量标同一个地点' : '' }),
+        el('button', { class: 'btn btn-sm btn-ghost', onclick: () => this.selectMissing() }, '全选未标'),
+        el('button', { class: 'btn btn-sm btn-ghost', onclick: () => this.clearSelection() }, '清空'),
+        el('button', { class: 'btn btn-sm btn-primary', onclick: () => this.openBatchPlace() }, '批量标地点'),
+        el('button', { class: 'btn btn-sm', onclick: () => this.toggleSelecting(false) }, '退出'));
+      main.appendChild(selbar);
+
+      const body = el('div', { class: 'ph-body' + (this.view === 'map' ? ' is-map' : ''), id: 'phBody' });
       main.appendChild(body);
 
       if (this.view === 'map') this.drawMap(body);
       else this.drawWall(body);
+      this.updateSelBar();
+    },
+
+    /* ---------------- 批量选择 ---------------- */
+    toggleSelecting(force) {
+      this.selecting = force === undefined ? !this.selecting : !!force;
+      if (!this.selecting) this.selected.clear();
+      this.renderMain();
+    },
+    toggleSelect(item, cardEl) {
+      const id = String(item.id);
+      if (this.selected.has(id)) this.selected.delete(id);
+      else this.selected.add(id);
+      const on = this.selected.has(id);
+      if (cardEl) {
+        cardEl.classList.toggle('sel', on);
+        const ch = cardEl.querySelector('.ph-check');
+        if (ch) { ch.classList.toggle('on', on); ch.textContent = on ? '✓' : ''; }
+      }
+      this.updateSelBar();
+    },
+    updateSelBar() {
+      const n = document.getElementById('phSelCount');
+      if (n) n.textContent = String(this.selected.size);
+      const b = document.getElementById('phSelBar');
+      if (b) b.hidden = !this.selecting;
+    },
+    clearSelection() {
+      this.selected.clear();
+      for (const c of document.querySelectorAll('.ph-card.sel, .ph-miss-i.sel')) {
+        c.classList.remove('sel');
+        const ch = c.querySelector('.ph-check');
+        if (ch) { ch.classList.remove('on'); ch.textContent = ''; }
+      }
+      this.updateSelBar();
+    },
+    selectMissing() {
+      const PL = window.PhotoLib;
+      for (const it of this.items) {
+        if (!PL.pointOf(it, this.st.places || {})) this.selected.add(String(it.id));
+      }
+      for (const c of document.querySelectorAll('.ph-card[data-pid], .ph-miss-i[data-pid]')) {
+        const on = this.selected.has(String(c.dataset.pid));
+        c.classList.toggle('sel', on);
+        const ch = c.querySelector('.ph-check');
+        if (ch) { ch.classList.toggle('on', on); ch.textContent = on ? '✓' : ''; }
+      }
+      this.updateSelBar();
+      window.Shell.toast(`已选 ${this.selected.size} 张没有坐标的照片`);
     },
 
     /* ---------------- 图片墙 ---------------- */
@@ -290,16 +361,21 @@
       const g = el('div', { class: 'ph-grid' });
       for (const it of list) {
         const kind = window.PhotoLib.placeKind(it, this.st.places || {});
+        const on = this.selected.has(String(it.id));
         g.appendChild(el('div', {
-          class: 'ph-card' + (kind ? ' has-pos' : ''),
+          class: 'ph-card' + (kind ? ' has-pos' : '') + (this.selecting ? ' selecting' : '') + (on ? ' sel' : ''),
           dataset: { pid: String(it.id) },
           title: it.name,
-          onclick: () => this.openViewer(it)
+          onclick: (e) => {
+            if (this.selecting) this.toggleSelect(it, e.currentTarget);
+            else this.openViewer(it);
+          }
         },
           el('div', { class: 'ph-thumb' },
             el('img', { dataset: { file: it.path, id: String(it.id) }, alt: it.name, loading: 'lazy' }),
             kind ? el('span', { class: 'ph-badge ' + kind, title: kind === 'exif' ? '照片自带坐标' : '手动标注的坐标' },
-              uiSpan('pin')) : null),
+              uiSpan('pin')) : null,
+            this.selecting ? el('span', { class: 'ph-check' + (on ? ' on' : ''), text: on ? '✓' : '' }) : null),
           el('div', { class: 'ph-meta' },
             el('div', { class: 'ph-name', text: it.name }),
             el('div', { class: 'ph-sub', text: this.subOf(it) })),
@@ -415,12 +491,15 @@
             el('span', { class: 'text-dim', text: '标一个坐标，它就会出现在地图上' })));
         const row = el('div', { class: 'ph-miss-row' });
         for (const it of noPos.slice(0, 24)) {
+          const on = me.selected.has(String(it.id));
           row.appendChild(el('button', {
-            class: 'ph-miss-i', title: it.name, dataset: { pid: String(it.id) },
-            onclick: () => me.editPlace(it)
+            class: 'ph-miss-i' + (me.selecting ? ' selecting' : '') + (on ? ' sel' : ''),
+            title: it.name, dataset: { pid: String(it.id) },
+            onclick: (e) => me.selecting ? me.toggleSelect(it, e.currentTarget) : me.editPlace(it)
           },
             el('img', { dataset: { file: it.path, id: String(it.id) }, alt: it.name }),
-            el('span', { class: 'ph-miss-n', text: it.name })));
+            el('span', { class: 'ph-miss-n', text: it.name }),
+            me.selecting ? el('span', { class: 'ph-check' + (on ? ' on' : ''), text: on ? '✓' : '' }) : null));
         }
         miss.appendChild(row);
         box.appendChild(miss);
@@ -473,22 +552,92 @@
     openViewer(item) {
       const layer = this.layer();
       const idx = this.shown.findIndex((x) => String(x.id) === String(item.id));
-      const box = el('div', { class: 'pv-box' },
+      const img = el('img', { src: toFileUrl(item.path), alt: item.name });
+      img.draggable = false;
+      const imgWrap = el('div', { class: 'pv-img', title: '滚轮缩放 · 拖动查看细节 · 双击复位' }, img);
+      const zoomEl = el('span', { class: 'pv-zoom', text: '100%', title: '双击图片或点这里复位' });
+      const state = { scale: 1, tx: 0, ty: 0 };
+      let dragging = false, drag = null;
+
+      const clampPan = () => {
+        const mx = imgWrap.clientWidth * (state.scale - 1) / 2;
+        const my = imgWrap.clientHeight * (state.scale - 1) / 2;
+        state.tx = Math.max(-mx, Math.min(mx, state.tx));
+        state.ty = Math.max(-my, Math.min(my, state.ty));
+      };
+      const apply = () => {
+        img.style.transform = state.scale === 1 ? 'none'
+          : `translate3d(${state.tx.toFixed(1)}px, ${state.ty.toFixed(1)}px, 0) scale(${state.scale.toFixed(4)})`;
+        zoomEl.textContent = Math.round(state.scale * 100) + '%';
+        imgWrap.classList.toggle('zoomed', state.scale > 1);
+        imgWrap.style.cursor = state.scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'zoom-in';
+      };
+      const resetZoom = () => {
+        state.scale = 1; state.tx = 0; state.ty = 0;
+        apply();
+      };
+
+      /* 滚轮以鼠标位置为中心缩放，最大 8 倍 */
+      imgWrap.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const old = state.scale;
+        const next = Math.max(1, Math.min(8, old * Math.exp(-e.deltaY * 0.0016)));
+        if (next === old) return;
+        const rect = imgWrap.getBoundingClientRect();
+        const mx = e.clientX - rect.left - rect.width / 2;
+        const my = e.clientY - rect.top - rect.height / 2;
+        state.tx = mx - (mx - state.tx) * (next / old);
+        state.ty = my - (my - state.ty) * (next / old);
+        state.scale = next;
+        if (next === 1) { state.tx = 0; state.ty = 0; }
+        clampPan(); apply();
+      }, { passive: false });
+
+      /* 放大后按住拖动看边角 */
+      imgWrap.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || state.scale <= 1) return;
+        e.preventDefault();
+        dragging = true;
+        drag = { x: e.clientX, y: e.clientY, tx: state.tx, ty: state.ty };
+        try { imgWrap.setPointerCapture(e.pointerId); } catch { /* 不支持就算了 */ }
+        apply();
+      });
+      imgWrap.addEventListener('pointermove', (e) => {
+        if (!drag) return;
+        state.tx = drag.tx + (e.clientX - drag.x);
+        state.ty = drag.ty + (e.clientY - drag.y);
+        clampPan(); apply();
+      });
+      const endDrag = (e) => {
+        if (!drag) return;
+        drag = null; dragging = false;
+        try { imgWrap.releasePointerCapture(e.pointerId); } catch { /* 已释放 */ }
+        apply();
+      };
+      imgWrap.addEventListener('pointerup', endDrag);
+      imgWrap.addEventListener('pointercancel', endDrag);
+
+      imgWrap.addEventListener('dblclick', (e) => { e.preventDefault(); resetZoom(); });
+      zoomEl.onclick = resetZoom;
+
+      const box = el('div', { class: 'pv-box pv-viewer' },
         el('div', { class: 'pv-head' },
           el('span', { class: 'pv-title', text: item.name }),
           el('div', { class: 'pv-head-r' },
             el('button', { class: 'btn btn-sm btn-ghost', onclick: () => this.editPlace(item) }, uiSpan('pin'), '标地点'),
             el('button', { class: 'btn btn-sm btn-ghost', onclick: () => API.raw.photos.reveal(item.path).catch(() => {}) }, uiSpan('folder'), '在文件夹里显示'),
             el('button', { class: 'pv-x', onclick: () => this.closeViewer() }, uiSpan('close')))),
-        el('div', { class: 'pv-img' }, el('img', { src: toFileUrl(item.path), alt: item.name })),
+        imgWrap,
         el('div', { class: 'pv-foot' },
           el('button', { class: 'btn btn-sm', onclick: () => this.step(-1) }, uiSpan('prev')),
           el('span', { class: 'pv-idx', text: (idx >= 0 ? idx + 1 : '—') + ' / ' + this.shown.length }),
+          zoomEl,
           el('button', { class: 'btn btn-sm', onclick: () => this.step(1) }, uiSpan('next'))),
-        el('div', { class: 'pv-info', text: this.infoOf(item) }));
+        el('div', { class: 'pv-info', text: this.infoOf(item) + ' · 滚轮缩放 / 拖动查看' }));
       layer.appendChild(box);
       layer.onclick = (e) => { if (e.target === layer) this.closeViewer(); };
       this._cur = idx;
+      resetZoom();
     },
 
     infoOf(item) {
@@ -545,6 +694,132 @@
       if (f) { f.hidden = true; }
     },
 
+    /* ---------------- 地点搜索 / 批量标地点 ---------------- */
+    geoPicker(onPick) {
+      const q = el('input', { class: 'ph-inp', type: 'text', placeholder: '输入地名，支持模糊，如 庐山 / 京都' });
+      const label = el('span', { text: '搜索' });
+      const btn = el('button', { class: 'btn btn-sm', type: 'button' }, uiSpan('search'), label);
+      const out = el('div', { class: 'ph-geo-res' });
+      const run = async () => {
+        const text = String(q.value || '').trim();
+        if (!text) { q.focus(); return; }
+        btn.disabled = true; label.textContent = '搜索中…'; out.innerHTML = '';
+        try {
+          const list = await API.raw.photos.geocode(text);
+          if (!Array.isArray(list) || !list.length) {
+            out.appendChild(el('p', { class: 'ph-geo-empty', text: '没找到，换个写法试试（如「杭州市」「Kyoto」）' }));
+            return;
+          }
+          for (const r of list.slice(0, 8)) {
+            out.appendChild(el('button', {
+              class: 'ph-geo-i', type: 'button', title: r.address || r.name,
+              onclick: (e) => {
+                for (const b of out.querySelectorAll('.on')) b.classList.remove('on');
+                e.currentTarget.classList.add('on');
+                onPick(r);
+              }
+            },
+              el('b', { text: r.name || r.address }),
+              el('span', { text: [r.address, r.source].filter(Boolean).join(' · ') })));
+          }
+        } catch (e) {
+          out.appendChild(el('p', { class: 'ph-geo-empty', text: (e && e.message) || '搜索失败，检查一下网络' }));
+        } finally {
+          btn.disabled = false; label.textContent = '搜索';
+        }
+      };
+      btn.onclick = run;
+      q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); run(); } });
+      return {
+        wrap: el('div', { class: 'ph-geo' }, el('div', { class: 'ph-row' },
+          el('span', { class: 'label', text: '搜地点' }), q, btn), out),
+        q
+      };
+    },
+
+    openBatchPlace(prefill) {
+      if (!this.selected.size) { window.Shell.toast('先点选要标地点的照片'); return; }
+      const ids = [...this.selected];
+      const items = this.items.filter((x) => this.selected.has(String(x.id)));
+      const p = prefill || {};
+      const lat = el('input', { class: 'ph-inp', type: 'text', inputmode: 'decimal', placeholder: '纬度，如 39.9042', value: p.lat !== undefined ? Number(p.lat).toFixed(5) : '' });
+      const lng = el('input', { class: 'ph-inp', type: 'text', inputmode: 'decimal', placeholder: '经度，如 116.4074', value: p.lng !== undefined ? Number(p.lng).toFixed(5) : '' });
+      const nm = el('input', { class: 'ph-inp', type: 'text', placeholder: '地点名（可留空）', value: p.name || '' });
+      const err = el('p', { class: 'ph-err', hidden: true });
+      const layer = this.layer();
+      const geo = this.geoPicker((r) => {
+        lat.value = Number(r.lat).toFixed(5);
+        lng.value = Number(r.lng).toFixed(5);
+        if (!nm.value) nm.value = r.name || '';
+        err.hidden = true;
+      });
+
+      const prev = el('div', { class: 'pv-batch-prev' });
+      for (const it of items.slice(0, 8)) {
+        prev.appendChild(el('div', { class: 'pv-batch-th', title: it.name },
+          el('img', { dataset: { file: it.path, id: String(it.id) }, alt: it.name }),
+          el('span', { text: it.name })));
+      }
+
+      const box = el('div', { class: 'pv-box pv-place pv-batch' },
+        el('div', { class: 'pv-head' },
+          el('span', { class: 'pv-title', text: `给 ${items.length} 张照片标地点` }),
+          el('button', { class: 'pv-x', onclick: () => this.closeViewer() }, uiSpan('close'))),
+        el('div', { class: 'pv-place-body pv-batch-body' },
+          el('div', { class: 'pv-batch-side' }, prev,
+            el('p', { class: 'hint', text: `已选 ${items.length} 张。带 GPS 的照片仍以照片自带坐标为优先。` })),
+          el('div', { class: 'pv-place-form' },
+            el('p', { class: 'hint', text: '输入地名搜索，或直接填经纬度；保存后所有选中的照片都会标到同一个点。' }),
+            geo.wrap,
+            el('div', { class: 'ph-row' }, el('span', { class: 'label', text: '地点名' }), nm),
+            el('div', { class: 'ph-row' }, el('span', { class: 'label', text: '纬度' }), lat),
+            el('div', { class: 'ph-row' }, el('span', { class: 'label', text: '经度' }), lng),
+            el('div', { class: 'ph-row' },
+              el('button', {
+                class: 'btn btn-sm',
+                onclick: () => {
+                  const keep = [...this.selected];
+                  this.closeViewer();
+                  this.view = 'map';
+                  this.renderMain();
+                  this.picking = (ll) => {
+                    this.selected = new Set(keep);
+                    this.openBatchPlace({ lat: ll.lat, lng: ll.lng, name: nm.value });
+                  };
+                  window.Shell.toast('在地图上点一下，就取那个位置的坐标', 'ok');
+                }
+              }, uiSpan('map'), '在地图上点一下取点')),
+            err)));
+
+      box.appendChild(el('div', { class: 'pv-foot', style: { justifyContent: 'flex-end' } },
+        el('button', { class: 'btn btn-sm', onclick: () => this.closeViewer() }, '取消'),
+        el('button', {
+          class: 'btn btn-sm btn-primary', onclick: async () => {
+            err.hidden = true;
+            try {
+              if (!lat.value.trim() && !lng.value.trim() && nm.value.trim()) {
+                const list = await API.raw.photos.geocode(nm.value.trim());
+                if (!list || !list[0]) throw new Error('没找到「' + nm.value.trim() + '」，请先搜索并选一个结果');
+                lat.value = Number(list[0].lat).toFixed(5);
+                lng.value = Number(list[0].lng).toFixed(5);
+              }
+              const r = await API.raw.photos.setPlaces(ids, { lat: lat.value, lng: lng.value, name: nm.value });
+              window.Shell.toast(`已给 ${r.count} 张照片标上地点`, 'ok');
+              this.selecting = false;
+              this.selected.clear();
+              this.closeViewer();
+              await this.reload();
+            } catch (e) {
+              err.textContent = (e && e.message) || '坐标不合法';
+              err.hidden = false;
+            }
+          }
+        }, '保存到这些照片')));
+      layer.appendChild(box);
+      layer.onclick = (e) => { if (e.target === layer) this.closeViewer(); };
+      this.ensureThumbs(prev);
+    },
+
     /* ---------------- 自定义坐标 ---------------- */
     editPlace(item) {
       const places = this.st.places || {};
@@ -555,6 +830,12 @@
       const lng = el('input', { class: 'ph-inp', type: 'text', inputmode: 'decimal', placeholder: '经度，如 116.4074', value: cur ? String(cur.lng) : '' });
       const nm = el('input', { class: 'ph-inp', type: 'text', placeholder: '地点名（可留空）', value: cur ? String(cur.name || '') : '' });
       const err = el('p', { class: 'ph-err', hidden: true });
+      const geo = this.geoPicker((r) => {
+        lat.value = Number(r.lat).toFixed(5);
+        lng.value = Number(r.lng).toFixed(5);
+        if (!nm.value) nm.value = r.name || '';
+        err.hidden = true;
+      });
 
       const box = el('div', { class: 'pv-box pv-place' },
         el('div', { class: 'pv-head' },
@@ -566,7 +847,8 @@
             el('p', { class: 'ph-name', text: item.name }),
             hasExif
               ? el('p', { class: 'hint', text: '这张照片自带坐标 ' + window.PhotoLib.fmtLatLng(item.gps.lat, item.gps.lng) + '，地图上按自带的显示。这里填的是「你自己记的地点」，一般不用填。' })
-              : el('p', { class: 'hint', text: '照片里没有 GPS 信息。填一个坐标（或在地图上点一下），它就会出现在足迹地图上。' }),
+              : el('p', { class: 'hint', text: '照片里没有 GPS 信息。可以搜地名自动填坐标，也可以手填或在地图上点一下。' }),
+            geo.wrap,
             el('div', { class: 'ph-row' }, el('span', { class: 'label', text: '地点名' }), nm),
             el('div', { class: 'ph-row' }, el('span', { class: 'label', text: '纬度' }), lat),
             el('div', { class: 'ph-row' }, el('span', { class: 'label', text: '经度' }), lng),
@@ -588,6 +870,12 @@
           class: 'btn btn-sm btn-primary', onclick: async () => {
             err.hidden = true;
             try {
+              if (!lat.value.trim() && !lng.value.trim() && nm.value.trim()) {
+                const list = await API.raw.photos.geocode(nm.value.trim());
+                if (!list || !list[0]) throw new Error('没找到「' + nm.value.trim() + '」，请先搜索并选一个结果');
+                lat.value = Number(list[0].lat).toFixed(5);
+                lng.value = Number(list[0].lng).toFixed(5);
+              }
               await API.raw.photos.setPlace(item.id, { lat: lat.value, lng: lng.value, name: nm.value });
               window.Shell.toast('已标上地点', 'ok');
               this.closeViewer();

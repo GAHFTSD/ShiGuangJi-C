@@ -539,3 +539,8 @@ body.has-mini-fab .toast-stack { bottom: 78px; }
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
+
+/* 浏览器界面模式（--browser-shell）：不显示“最小化/最大化/关闭”，标题栏也不再是拖动区 */
+body.browser-shell .titlebar { -webkit-app-region: no-drag; app-region: no-drag; }
+body.browser-shell .win-controls { display: none !important; }
+body.browser-shell #titlebar { cursor: default; }

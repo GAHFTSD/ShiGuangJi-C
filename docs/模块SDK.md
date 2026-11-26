@@ -208,6 +208,14 @@ UI_CSS   RCDATA "…\style.css"          // 可选
 "myplugin" = @(@("src\modules\myplugin\renderer.js"), "src\modules\myplugin\style.css")
 ```
 
+如果模块拆成多个 C 文件，在表项里加第三项（额外源文件数组）：
+
+```powershell
+"myplugin" = @(@("...\renderer.js"), $null, @("src\modules\myplugin\catalog.c", "src\modules\myplugin\net.c"))
+```
+
+`mods.dll` 就是这么拆的（`catalog.c / providers.c / download.c / conflict.c`）。
+
 编译命令会把 `module.c + module_common.c + sgj.c + cJSON.c + 资源` 一起链成
 `build\modules\myplugin.dll`（`/MT` 静态 CRT，不依赖 VC 运行库）。
 
@@ -236,8 +244,8 @@ UI_CSS   RCDATA "…\style.css"          // 可选
 
 ## 6. 调试
 
-- `ShiGuangJi.exe --dev` → WebView2 远程调试端口 9333：
-  `http://127.0.0.1:9333/json` 能看到「应用界面」和「浏览器画布」两个 target。
+- 启动后看 `<数据目录>\ui-url.txt`，用系统浏览器打开；浏览器开发者工具可直接调
+  `/api`、`/events`。`--no-open` 可禁止自动弹浏览器。
 - 模块 `init` 失败、清单错、ABI 不匹配都会出现在
   `%LOCALAPPDATA%\ShiGuangJi-C\logs\app.log` 与界面「设置 → 插件」的错误列表里。
 - C 侧崩溃没有沙箱兜底：先用 `--data-dir` 指向测试库，再加 `OutputDebugString`/日志。

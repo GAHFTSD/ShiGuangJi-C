@@ -359,9 +359,9 @@ static int browser_invoke(const char *channel, const char *args_json, char **out
     res = cJSON_CreateBool(1);
   } else if (!strcmp(channel, "browser:env")) {
     res = cJSON_CreateObject();
-    cJSON_AddStringToObject(res, "engine", "WebView2");
+    cJSON_AddStringToObject(res, "engine", "system-browser");
     cJSON_AddStringToObject(res, "chromium", "system");
-    cJSON_AddBoolToObject(res, "webview", 1);
+    cJSON_AddBoolToObject(res, "webview", 0);
   } else if (!strcmp(channel, "browser:ntpSites")) {
     res = cJSON_CreateArray();
     for (int i = 0; SITES[i][0]; i++) {
@@ -463,7 +463,7 @@ static int browser_invoke(const char *channel, const char *args_json, char **out
     g_host->dealloc(p);
   } else if (!strcmp(channel, "browser:saveShot") || !strcmp(channel, "browser:copyShot") ||
              !strcmp(channel, "browser:revealShot") || !strcmp(channel, "browser:ocrShot")) {
-    rc = -1; *out_error = mod_ret_error("C 版的浏览器截图 / OCR 还没接（WebView2 的 CapturePreview 留待下一步）");
+    rc = -1; *out_error = mod_ret_error("浏览器版没有内置画布，截图 / OCR 需要系统浏览器完成");
   } else if (!strcmp(channel, "browser:toNetdisk")) {
     rc = -1; *out_error = mod_ret_error("从浏览器发送到网盘需要跨模块调用，C 版暂未接线");
   } else {

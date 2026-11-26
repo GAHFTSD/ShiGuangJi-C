@@ -166,6 +166,7 @@ contextBridge.exposeInMainWorld('SGJ', {
     overview: (o) => inv('platform:overview', o || {}),
     openClient: (id) => inv('platform:openClient', id),
     applySteam: (accountId) => inv('platform:applySteam', accountId),
+    syncSteam: () => inv('platform:syncSteam'),
     detail: (o) => inv('platform:detail', o || {}),
     openApp: (appid, platform) => inv('platform:openApp', { appid, platform }),
     // 未安装的卡片点「安装」→ 主进程 shell.openExternal('steam://install/<appid>')
@@ -301,6 +302,8 @@ contextBridge.exposeInMainWorld('SGJ', {
     addRoot: (dir) => inv('photos:addRoot', dir),
     removeRoot: (dir) => inv('photos:removeRoot', dir),
     setPlace: (id, place) => inv('photos:setPlace', { id, place }),
+    setPlaces: (ids, place) => inv('photos:setPlaces', { ids, place }),
+    geocode: (q) => inv('photos:geocode', q),
     clearPlace: (id) => inv('photos:clearPlace', id),
     setSort: (mode) => inv('photos:setSort', mode),
     mapConfig: (patch) => inv('photos:mapConfig', patch || {}),
@@ -379,6 +382,37 @@ contextBridge.exposeInMainWorld('SGJ', {
   /* 第五十八轮：dll 模块清单（渲染层用它注入脚本 / 显示「这是真 dll」） */
   modules: {
     list: () => inv('modules:list')
+  },
+
+  /* ---------------- 模组插件（官方 mods.dll） ----------------
+     频道前缀 mods:；事件走 mod:mods:*（下面的 on 已按 mod: 前缀放行）。 */
+  mods: {
+    status: () => inv('mods:status'),
+    gamesMeta: () => inv('mods:gamesMeta'),
+    sources: () => inv('mods:sources'),
+    bind: (p) => inv('mods:bind', p || {}),
+    unbind: (p) => inv('mods:unbind', p || {}),
+    sync: (p) => inv('mods:sync', p || {}),
+    syncStatus: (p) => inv('mods:syncStatus', p || {}),
+    list: (p) => inv('mods:list', p || {}),
+    categories: (p) => inv('mods:categories', p || {}),
+    detail: (p) => inv('mods:detail', p || {}),
+    checkInstall: (p) => inv('mods:checkInstall', p || {}),
+    download: (p) => inv('mods:download', p || {}),
+    queue: () => inv('mods:queue'),
+    queueAction: (p) => inv('mods:queueAction', p || {}),
+    installed: (p) => inv('mods:installed', p || {}),
+    toggle: (p) => inv('mods:toggle', p || {}),
+    uninstall: (p) => inv('mods:uninstall', p || {}),
+    importArchive: (p) => inv('mods:import', p || {}),
+    importSmods: (p) => inv('mods:importSmods', p || {}),
+    conflicts: (p) => inv('mods:conflicts', p || {}),
+    rules: () => inv('mods:rules'),
+    rulesImport: () => inv('mods:rulesImport'),
+    rulesExport: () => inv('mods:rulesExport'),
+    rulesReset: () => inv('mods:rulesReset'),
+    setSettings: (p) => inv('mods:setSettings', p || {}),
+    openUrl: (url) => inv('mods:openUrl', { url: String(url || '') })
   },
 
   on: (channel, handler) => {

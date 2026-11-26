@@ -20,6 +20,13 @@ char *uipack_extract(void) {
   snprintf(base, sizeof(base), "%s\\ShiGuangJi-C\\ui-%s-%08llx", local, SGJ_VERSION,
            (unsigned long long)(hash & 0xFFFFFFFFULL));
   free(local);
+  path_mkdirs(base);
+  /* 便携/受限环境：%LOCALAPPDATA% 不可写时，退到数据目录（--data-dir 可指定） */
+  if (!path_is_dir(base)) {
+    snprintf(base, sizeof(base), "%s\\ui-%s-%08llx", sgj_data_dir(), SGJ_VERSION,
+             (unsigned long long)(hash & 0xFFFFFFFFULL));
+    path_mkdirs(base);
+  }
   char *index = path_join(base, "index.html");
   if (path_exists(index)) { free(index); return xstrdup(base); }
   path_mkdirs(base);

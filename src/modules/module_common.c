@@ -67,6 +67,14 @@ static char *host_dup(const char *s) {
 char *mod_res_dup(const wchar_t *name) {
   size_t n = 0;
   char *p = mod_load_resource(name, &n);
+  /* MinGW 的 windres 把 MANIFEST 当关键字（MSVC rc 不会），所以测试构建用 SGJ_ 前缀；
+     MSVC 正式构建仍然叫 MANIFEST / UI_JS / UI_CSS，这里只是多一次兜底查找。 */
+  if (!p && name && wcslen(name) < 56) {
+    wchar_t alt[64];
+    wcscpy(alt, L"SGJ_");
+    wcscat(alt, name);
+    p = mod_load_resource(alt, &n);
+  }
   if (!p) return NULL;
   char *c = (char *)malloc(n + 1);
   if (!c) return NULL;

@@ -1,4 +1,4 @@
-#include "api.h"
+﻿#include "api.h"
 #include "modules.h"
 #include "store.h"
 #include "net.h"
@@ -238,8 +238,14 @@ static int host_dispatch(const char *channel, cJSON *args, char **out_json, char
     cJSON_AddStringToObject(o, "name", "拾光集");
     cJSON_AddStringToObject(o, "version", SGJ_VERSION);
     cJSON_AddStringToObject(o, "platform", "win32");
-    cJSON_AddStringToObject(o, "electron", "native-c / WebView2");
+    cJSON_AddStringToObject(o, "electron", "native-c / browser-shell");
     cJSON_AddStringToObject(o, "dataDir", sgj_data_dir());
+    cJSON_AddStringToObject(o, "shell", "browser");
+    {
+      char u[700];
+      snprintf(u, sizeof(u), "%s/?shell=browser", sgj_base_url());
+      cJSON_AddStringToObject(o, "url", u);
+    }
     return ret_json(o, out_json);
   }
   if (!strcmp(channel, "settings:get")) return ret_json(store_get("settings"), out_json);
@@ -281,20 +287,11 @@ static int host_dispatch(const char *channel, cJSON *args, char **out_json, char
     cJSON_Delete(settings);
     return ret_json(plugins_list_json(), out_json);
   }
-  if (!strcmp(channel, "win:minimize")) { ShowWindow(sgj_main_window(), SW_MINIMIZE); return ret_json(cJSON_CreateBool(1), out_json); }
-  if (!strcmp(channel, "win:maximize")) {
-    HWND h = sgj_main_window();
-    ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
-    return ret_json(cJSON_CreateBool(1), out_json);
-  }
+  if (!strcmp(channel, "win:minimize")) { return ret_json(cJSON_CreateBool(1), out_json); }
+  if (!strcmp(channel, "win:maximize")) { return ret_json(cJSON_CreateBool(1), out_json); }
   if (!strcmp(channel, "win:close")) { PostMessageW(sgj_main_window(), WM_CLOSE, 0, 0); return ret_json(cJSON_CreateBool(1), out_json); }
-  if (!strcmp(channel, "win:devtools")) { extern void webview_open_devtools(void); webview_open_devtools(); return ret_json(cJSON_CreateBool(1), out_json); }
-  if (!strcmp(channel, "win:drag")) {
-    HWND h = sgj_main_window();
-    ReleaseCapture();
-    SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-    return ret_json(cJSON_CreateBool(1), out_json);
-  }
+  if (!strcmp(channel, "win:devtools")) { return ret_error(out_error, "浏览器版没有内置 DevTools，请用系统浏览器的开发者工具"); }
+  if (!strcmp(channel, "win:drag")) { return ret_json(cJSON_CreateBool(1), out_json); }
   if (!strcmp(channel, "shell:openPath")) { const char *p = arg_str(args, 0, ""); if (*p) open_path(p); return ret_json(cJSON_CreateBool(1), out_json); }
   if (!strcmp(channel, "shell:revealPath")) { const char *p = arg_str(args, 0, ""); if (*p) reveal_in_explorer(p); return ret_json(cJSON_CreateBool(1), out_json); }
   if (!strcmp(channel, "shell:openUrl")) {
@@ -501,7 +498,7 @@ static int host_dispatch(const char *channel, cJSON *args, char **out_json, char
     open_path(modules_dir());
     return ret_json(cJSON_CreateBool(1), out_json);
   }
-  /* 内嵌浏览器画布（宿主里的第二个 WebView2，由界面报告位置） */
+  /* 浏览器画布（轻量版交给系统默认浏览器，这里只记录地址） */
   if (!strcmp(channel, "browser:viewShow")) {
     cJSON *o = arg_obj(args, 0);
     int x = o ? json_int(o, "x", 0) : 0;
